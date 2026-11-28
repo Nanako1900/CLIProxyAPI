@@ -90,7 +90,7 @@ func (e *ClaudeExecutor) PrepareRequestAuth(ctx context.Context, auth *cliproxya
 		if seed == "" {
 			seed = "claude-setup-token|" + apiKey
 		}
-		claudeauth.StoreMetadataString(&auth.Metadata, "account_uuid", helps.StableClaudeCLIAccountUUID(seed))
+		claudeauth.StoreFallbackAccountUUID(&auth.Metadata, helps.StableClaudeCLIAccountUUID(seed))
 		claudeauth.StoreMetadataString(&auth.Metadata, claudeAccountProfileCheckedAtKey, time.Now().UTC().Format(time.RFC3339))
 		return auth, nil
 	}
@@ -106,7 +106,7 @@ func (e *ClaudeExecutor) PrepareRequestAuth(ctx context.Context, auth *cliproxya
 			if seed == "" {
 				seed = "claude-oauth-fallback|" + apiKey
 			}
-			claudeauth.StoreMetadataString(&auth.Metadata, "account_uuid", helps.StableClaudeCLIAccountUUID(seed))
+			claudeauth.StoreFallbackAccountUUID(&auth.Metadata, helps.StableClaudeCLIAccountUUID(seed))
 			claudeauth.StoreMetadataString(&auth.Metadata, claudeAccountProfileCheckedAtKey, time.Now().UTC().Format(time.RFC3339))
 			return auth, nil
 		}
@@ -118,15 +118,13 @@ func (e *ClaudeExecutor) PrepareRequestAuth(ctx context.Context, auth *cliproxya
 		if seed == "" {
 			seed = "claude-oauth-fallback|" + apiKey
 		}
-		claudeauth.StoreMetadataString(&auth.Metadata, "account_uuid", helps.StableClaudeCLIAccountUUID(seed))
+		claudeauth.StoreFallbackAccountUUID(&auth.Metadata, helps.StableClaudeCLIAccountUUID(seed))
 		claudeauth.StoreMetadataString(&auth.Metadata, claudeAccountProfileCheckedAtKey, time.Now().UTC().Format(time.RFC3339))
 		return auth, nil
 	}
-	claudeauth.StoreMetadataString(&auth.Metadata, "account_uuid", profile.Account.UUID)
-	claudeauth.StoreMetadataString(&auth.Metadata, "email", profile.Account.Email)
-	claudeauth.StoreMetadataString(&auth.Metadata, "organization_uuid", profile.Organization.UUID)
-	claudeauth.StoreMetadataString(&auth.Metadata, "organization_name", profile.Organization.Name)
-	claudeauth.StoreMetadataString(&auth.Metadata, "plan_type", profile.SubscriptionPlan())
+	var data claudeauth.ClaudeTokenData
+	profile.ApplyTo(&data)
+	data.ApplyProfileMetadata(&auth.Metadata)
 	claudeauth.StoreMetadataString(&auth.Metadata, claudeAccountProfileCheckedAtKey, time.Now().UTC().Format(time.RFC3339))
 	return auth, nil
 }
@@ -171,12 +169,8 @@ func (e *ClaudeExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (
 	claudeauth.StoreMetadataValue(&auth.Metadata, "access_token", td.AccessToken)
 	claudeauth.StoreMetadataString(&auth.Metadata, "refresh_token", td.RefreshToken)
 	// Profile fields are optional when token rotation succeeds but the follow-up
-	// profile lookup fails. Never erase the previously resolved credential identity.
-	claudeauth.StoreMetadataString(&auth.Metadata, "email", td.Email)
-	claudeauth.StoreMetadataString(&auth.Metadata, "account_uuid", td.AccountUUID)
-	claudeauth.StoreMetadataString(&auth.Metadata, "organization_uuid", td.OrganizationUUID)
-	claudeauth.StoreMetadataString(&auth.Metadata, "organization_name", td.OrganizationName)
-	claudeauth.StoreMetadataString(&auth.Metadata, "plan_type", td.PlanType)
+	// profile lookup fails. A confirmed identity switch must drop its old entitlement.
+	td.ApplyProfileMetadata(&auth.Metadata)
 	claudeauth.StoreMetadataValue(&auth.Metadata, "expired", td.Expire)
 	claudeauth.StoreMetadataValue(&auth.Metadata, "type", "claude")
 	claudeauth.StoreMetadataValue(&auth.Metadata, "last_refresh", time.Now().Format(time.RFC3339))

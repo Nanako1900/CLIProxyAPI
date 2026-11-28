@@ -219,29 +219,13 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 
 		// Create token storage
 		tokenStorage := anthropicAuth.CreateTokenStorage(bundle)
-		metadata := map[string]any{"email": tokenStorage.Email}
-		if tokenStorage.AccountUUID != "" {
-			metadata["account_uuid"] = tokenStorage.AccountUUID
-		}
-		if tokenStorage.OrganizationUUID != "" {
-			metadata["organization_uuid"] = tokenStorage.OrganizationUUID
-		}
-		if tokenStorage.PlanType != "" {
-			metadata["plan_type"] = tokenStorage.PlanType
-		}
-		if tokenStorage.OrganizationName != "" {
-			metadata["organization_name"] = tokenStorage.OrganizationName
-		}
-		if len(tokenStorage.DeviceIDs) > 0 {
-			metadata[claude.ClaudeDeviceIDsMetadataKey] = append([]string(nil), tokenStorage.DeviceIDs...)
-		}
 		fileName := claude.CredentialFileName(tokenStorage.Email, tokenStorage.OrganizationUUID, tokenStorage.AccountUUID)
 		record := &coreauth.Auth{
 			ID:       fileName,
 			Provider: "claude",
 			FileName: fileName,
 			Storage:  tokenStorage,
-			Metadata: metadata,
+			Metadata: tokenStorage.Metadata,
 		}
 		savedPath, okSaved := h.commitAndCompleteBuiltinOAuthSession(ctx, state, "anthropic", sessionProxyURL, record, "Failed to save authentication tokens", false)
 		if !okSaved {

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude/seat"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 )
 
@@ -37,7 +38,29 @@ func MergeExistingAuthMetadata(target *Auth, existingMap map[string]any) {
 	}
 	_, targetHadOAuthProvider := target.Metadata["oauth_provider"]
 	_, targetHadPortal := target.Metadata["portal"]
+	claude := strings.EqualFold(target.Provider, "claude")
+	var sameClaudeIdentity, keepPriorSeat bool
+	if claude {
+		id := seat.IdentityOf(target.Metadata)
+		sameClaudeIdentity = id.Bound() && id == seat.IdentityOf(existingMap)
+		observation, login := target.Storage.(interface{ ClaudeSeatObserved() bool })
+		keepPriorSeat = sameClaudeIdentity && login && !observation.ClaudeSeatObserved()
+	}
 	for k, v := range existingMap {
+		if claude {
+			switch k {
+			case seat.MetadataKey:
+				// Only an unsuccessful lookup on a verified same-identity login
+				// may retain a prior observation. Never resurrect a cleared seat.
+				if !keepPriorSeat {
+					continue
+				}
+			case seat.FableOverride, "plan_type", "subscription_type", "subscriptionType", "account_uuid", "organization_uuid", "email", "organization_name":
+				if !sameClaudeIdentity {
+					continue
+				}
+			}
+		}
 		if IsAuthTokenPayloadKey(k) {
 			continue
 		}
@@ -65,13 +88,33 @@ func MergeExistingAuthMetadata(target *Auth, existingMap map[string]any) {
 // MergePreparedAuth merges prepared request auth updates into current without modifying
 // refresh lifecycle fields (such as LastRefreshedAt, LastError, or cooldown status).
 func MergePreparedAuth(base, current, updated *Auth) *Auth {
+	if staleClaudeIdentity(base, current, updated) {
+		return current.Clone()
+	}
 	return mergeAuthContent(base, current, updated)
+}
+
+// A concurrent replacement can keep the same local credential ID. Do not
+// attach an old identity's rotated tokens or seat to its replacement.
+func staleClaudeIdentity(base, current, updated *Auth) bool {
+	if base == nil || current == nil || updated == nil || !strings.EqualFold(current.Provider, "claude") {
+		return false
+	}
+	before, now := seat.IdentityOf(base.Metadata), seat.IdentityOf(current.Metadata)
+	if before == now {
+		return false
+	}
+	return (before.Account != "" && before.Account != now.Account) ||
+		(before.Org != "" && before.Org != now.Org) || now.Conflicts(seat.IdentityOf(updated.Metadata))
 }
 
 // MergeRefreshedAuth merges the refresh results from updated (derived from base)
 // into the latest runtime auth current, preserving concurrent user modifications
 // and active cooldowns.
 func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
+	if staleClaudeIdentity(base, current, updated) {
+		return current.Clone()
+	}
 	merged := mergeAuthContent(base, current, updated)
 	if merged == nil || current == nil || updated == nil {
 		return merged
@@ -303,6 +346,15 @@ func mergeAuthContent(base, current, updated *Auth) *Auth {
 
 	if updated.CodexRefreshPatch != nil {
 		merged.Metadata = updated.CodexRefreshPatch.Apply(merged.Metadata)
+	}
+	if strings.EqualFold(current.Provider, "claude") && seat.IdentityOf(current.Metadata).Conflicts(seat.IdentityOf(merged.Metadata)) {
+		// These values are scoped to the identity, not the local file. A
+		// simultaneous edit to the old identity must not follow the new one.
+		delete(merged.Metadata, seat.FableOverride)
+		delete(merged.Metadata, seat.MetadataKey)
+		if tier := seat.Raw(updated.Metadata[seat.MetadataKey]); tier != "" && claudeSubscriptionPlan(updated) == "team" && seat.IdentityOf(updated.Metadata).Bound() {
+			merged.Metadata[seat.MetadataKey] = tier
+		}
 	}
 
 	// 2. Storage and Runtime

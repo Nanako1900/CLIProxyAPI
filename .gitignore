@@ -35,6 +35,7 @@ docs/*
 !docs/usage-accounting.md
 !docs/account-pools-design.md
 !docs/account-pools.md
+!docs/claude-team-seat-entitlement_CN.md
 !docs/websocket-tunnel.md
 !docs/websocket-tunnel_CN.md
 AGENTS.md

@@ -23,6 +23,8 @@ type ClaudeTokenData struct {
 	OrganizationUUID string `json:"organization_uuid"`
 	// PlanType is the subscription reported by the OAuth profile.
 	PlanType string `json:"plan_type,omitempty"`
+	// SeatTier is nil if no profile was obtained. A non-nil empty value revokes a prior seat.
+	SeatTier *string `json:"-"`
 
 	// OrganizationName is the display name returned by OAuth.
 	OrganizationName string `json:"organization_name"`

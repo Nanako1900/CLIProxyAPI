@@ -76,13 +76,21 @@ Pro and Free subscriptions are skipped without contacting Claude, consuming a
 retry attempt, or cooling down the account. They can still serve other models.
 The scoped model list does not advertise Fable if no member is eligible.
 
-OAuth login and token refresh save `plan_type` when the profile reports it.
-Max is eligible by default. An older OAuth credential or a setup token with no
-known plan is not tried speculatively. Refresh or sign in again to populate the
-plan. For a subscription whose Fable access you have independently confirmed,
-you can set the boolean `claude_fable_enabled: true` in its credential metadata;
-this cannot override a known Pro or Free plan. Set it to `false` to opt out even
-on Max. Ordinary Claude API keys keep their existing model configuration.
+Max, Ultra, and **Team Premium** are eligible by default. Team stays `plan_type: team`;
+CPA determines the member's seat from the OAuth profile, not the organization's name
+or rate-limit tier. Standard and unknown seats are not tried automatically. This
+check does not enable usage credits or override an organization's model settings.
+
+For existing Team credentials, wait for a normal OAuth refresh, refresh that credential
+via `POST /v8/management/credentials/refresh`, or sign in again. Check
+`claude_team_seat` in the [v8 credential list](management-api-v8.md#claude-team-seats).
+Missing profile data is not evidence of a Standard seat. The router does not fetch
+a profile just because a Fable request or model-list request arrived.
+
+An existing boolean `claude_fable_enabled: false` opts the credential out, even on
+Team Premium, Max, or Ultra. An explicit `true` still requires the administrator to
+independently confirm upstream access and any billing implications; it cannot override
+a known Pro or Free plan. Ordinary Claude API keys keep their existing configuration.
 
 ### Diagnosing failed requests
 

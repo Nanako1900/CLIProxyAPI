@@ -687,6 +687,11 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 		"size":           int64(0),
 	}
 	entry["success"] = auth.Success
+	if quota.v8 {
+		if teamSeat := auth.ClaudeTeamSeat(); teamSeat != "" {
+			entry["claude_team_seat"] = teamSeat
+		}
+	}
 	entry["failed"] = auth.Failed
 	entry["recent_requests"] = auth.RecentRequestsSnapshot(time.Now())
 	entry["quota"] = quotaObservationPayloadForProvider(auth.Provider, auth.Quota)
