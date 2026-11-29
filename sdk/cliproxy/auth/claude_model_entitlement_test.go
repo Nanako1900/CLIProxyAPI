@@ -132,6 +132,13 @@ func TestClaudeFableEntitlementMetadata(t *testing.T) {
 		{"unknown", "claude", "", nil, false},
 		{"legacy Pro", "claude", "", map[string]any{"subscriptionType": "Pro", "claude_fable_enabled": true}, false},
 		{"Max", "claude", "", map[string]any{"subscription_type": "claude_max"}, true},
+		{"Ultra", "claude", "", map[string]any{"plan_type": "claude_ultra"}, true},
+		{"unbound Team tier", "claude", "", map[string]any{"plan_type": "team", "account_uuid": "a", "claude_seat_tier": "team_tier_1"}, false},
+		{"Team opt out", "claude", "", map[string]any{"plan_type": "team", "claude_seat_tier": "team_tier_1", "account_uuid": "a", "organization_uuid": "org", "claude_fable_enabled": false}, false},
+		{"Team opt in", "claude", "", map[string]any{"plan_type": "team", "claude_seat_tier": "team_standard", "claude_fable_enabled": true}, true},
+		{"old Team", "claude", "", map[string]any{"plan_type": "team", "claude_fable_enabled": "true", "rate_limit_tier": "default_claude_max_5x"}, false},
+		{"Free override", "claude", "", map[string]any{"plan_type": "free", "claude_fable_enabled": true}, false},
+		{"Enterprise", "claude", "", map[string]any{"plan_type": "enterprise", "claude_seat_tier": "team_tier_1"}, false},
 		{"explicitly enabled", "claude", "", map[string]any{"claude_fable_enabled": true}, true},
 		{"explicitly disabled", "claude", "", map[string]any{"plan_type": "max", "claude_fable_enabled": false}, false},
 		{"API key", "claude", "sk-ant-api-example", nil, true},
@@ -160,12 +167,16 @@ type fablePrepareExecutor struct {
 func (e *fablePrepareExecutor) ShouldPrepareRequestAuth(a *Auth) bool { return a.ID == e.downgradeID }
 func (e *fablePrepareExecutor) PrepareRequestAuth(_ context.Context, a *Auth) (*Auth, error) {
 	e.prepared++
-	a.Metadata["plan_type"] = "pro"
+	if a.Metadata["plan_type"] == "team" {
+		a.Metadata["claude_seat_tier"] = "team_standard"
+	} else {
+		a.Metadata["plan_type"] = "pro"
+	}
 	return a, nil
 }
 
 func TestClaudeFableEntitlementChangedOnBoundAccount(t *testing.T) {
-	for _, kind := range []string{"execute", "count", "stream", "backup-cooling"} {
+	for _, kind := range []string{"execute", "count", "stream", "backup-cooling", "team-seat"} {
 		t.Run(kind, func(t *testing.T) {
 			ctx := poolTestContext("basic")
 			m := NewManager(nil, nil, nil)
@@ -182,6 +193,10 @@ func TestClaudeFableEntitlementChangedOnBoundAccount(t *testing.T) {
 			const backup = "backup-max"
 			for id, priority := range map[string]string{high: "1", backup: "0"} {
 				a := &Auth{ID: id, Provider: "claude", Status: StatusActive, PoolID: "basic", Attributes: map[string]string{"priority": priority}, Metadata: map[string]any{"plan_type": "max"}}
+				if kind == "team-seat" {
+					a.Metadata["plan_type"], a.Metadata["claude_seat_tier"] = "team", "team_tier_1"
+					a.Metadata["account_uuid"], a.Metadata["organization_uuid"] = id, "org"
+				}
 				if _, err := m.Register(ctx, a); err != nil {
 					t.Fatal(err)
 				}

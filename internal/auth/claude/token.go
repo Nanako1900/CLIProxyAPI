@@ -55,8 +55,13 @@ type ClaudeTokenStorage struct {
 
 	// Metadata holds arbitrary key-value pairs injected via hooks.
 	// It is not exported to JSON directly to allow flattening during serialization.
-	Metadata map[string]any `json:"-"`
+	Metadata     map[string]any `json:"-"`
+	seatObserved bool
 }
+
+// ClaudeSeatObserved distinguishes an authoritative empty seat at login from a
+// failed profile lookup. It is only needed while merging an existing file.
+func (ts *ClaudeTokenStorage) ClaudeSeatObserved() bool { return ts.seatObserved }
 
 // SetMetadata allows external callers to inject metadata into the storage before saving.
 func (ts *ClaudeTokenStorage) SetMetadata(meta map[string]any) {

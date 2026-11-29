@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude/seat"
 )
 
 // ErrorCodePoolModelNotSupported denotes a permanent model/credential mismatch,
@@ -30,10 +32,7 @@ func isClaudeFableModel(model string) bool {
 	return base == "claude-fable" || strings.HasPrefix(base, "claude-fable-")
 }
 
-func claudeFableAllowed(a *Auth) bool {
-	if !claudeSubscriptionAuth(a) {
-		return true
-	}
+func claudeSubscriptionPlan(a *Auth) string {
 	plan := authMetadataString(a, "plan_type")
 	if plan == "" {
 		plan = authAttribute(a, "plan_type")
@@ -44,14 +43,30 @@ func claudeFableAllowed(a *Auth) bool {
 	if plan == "" {
 		plan = authMetadataString(a, "subscriptionType")
 	}
-	plan = strings.TrimPrefix(strings.ToLower(plan), "claude_")
+	return strings.TrimPrefix(strings.ToLower(plan), "claude_")
+}
+
+// ClaudeTeamSeat returns the same classification used by routing. An empty
+// string means the credential is not a Claude Team subscription.
+func (a *Auth) ClaudeTeamSeat() string {
+	if !claudeSubscriptionAuth(a) || claudeSubscriptionPlan(a) != "team" {
+		return ""
+	}
+	return seat.Classification(a.Metadata)
+}
+
+func claudeFableAllowed(a *Auth) bool {
+	if !claudeSubscriptionAuth(a) {
+		return true
+	}
+	plan := claudeSubscriptionPlan(a)
 	if plan == "pro" || plan == "free" {
 		return false
 	}
-	if enabled, ok := a.Metadata["claude_fable_enabled"].(bool); ok {
+	if enabled, ok := a.Metadata[seat.FableOverride].(bool); ok {
 		return enabled
 	}
-	return plan == "max"
+	return plan == "max" || plan == "ultra" || (plan == "team" && seat.Classification(a.Metadata) == seat.Premium)
 }
 
 // ClaudePlanAllowsModel evaluates only subscription entitlement. Model registration,

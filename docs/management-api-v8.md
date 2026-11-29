@@ -274,6 +274,19 @@ available at `/usage.html`; all account data requests require management
 authentication. Values are USD API base-price estimates and include explicit
 coverage counts for unpriced or partial usage.
 
+### Claude Team seats
+
+`GET /v8/management/credentials` includes the read-only `claude_team_seat` for
+Claude Team subscriptions: `premium`, `standard`, or `unknown`. Other credential
+types omit the field. `unknown` means the server lacks a recognized, identity-bound
+seat; it is not a synonym for `standard`. This field describes the seat, not remaining
+quota, an organization setting, or a manual Fable opt-out.
+
+To update one existing OAuth credential, `POST /v8/management/credentials/refresh`
+with `{"name":"<credential-file>"}` and read the credential list again. Token rotation
+can succeed even if the profile is unavailable. No inference request is needed.
+See [Fable eligibility](account-pools.md#claude-fable-eligibility).
+
 ## OAuth
 
 The login endpoint is shared by all providers. Set the `provider` JSON field to

@@ -5,6 +5,9 @@ commit `953fb2444350c6c36052dda46cac0abce6b23ea6` of
 [Cli-Proxy-API-Management-Center](https://github.com/router-for-me/Cli-Proxy-API-Management-Center).
 The source archive SHA-256 is checked before any build steps run.
 
+`claude-team-seat.patch` displays the v8 credential's Team seat class on Claude
+quota cards. Older servers show an unknown seat rather than assuming Standard.
+
 `native-settings.patch` adds the picker to Advanced → Default headers and updates
 all seven locales. It also corrects an upstream HTML-escaping assertion and tests
 it in English and Chinese, keeping Linux test order from breaking the build.

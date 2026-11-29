@@ -88,6 +88,7 @@ func TestClaudeExecutorPrepareRequestAuthPopulatesCredentialIdentity(t *testing.
 		profile.Account.Email = "user@example.com"
 		profile.Organization.UUID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 		profile.Organization.Name = "Example Org"
+		profile.Organization.Type, profile.Organization.SeatTier = "claude_team", "team_tier_1"
 		return profile, nil
 	}
 	auth := &cliproxyauth.Auth{
@@ -114,6 +115,9 @@ func TestClaudeExecutorPrepareRequestAuthPopulatesCredentialIdentity(t *testing.
 	}
 	if got := prepared.Metadata["organization_uuid"]; got != "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" {
 		t.Fatalf("organization_uuid = %#v, want upstream profile organization", got)
+	}
+	if prepared.Metadata["claude_seat_tier"] != "team_tier_1" || prepared.Metadata["plan_type"] != "team" {
+		t.Fatal("prepared identity lost its Team seat")
 	}
 	if executor.ShouldPrepareRequestAuth(prepared) {
 		t.Fatal("ShouldPrepareRequestAuth() = true after identity was populated")
@@ -322,7 +326,7 @@ func TestClaudeExecutorPrepareRequestAuthEmptyAccountUUIDInProfileFallback(t *te
 			"api_key": "sk-ant-oat01-empty-uuid",
 		},
 		Metadata: map[string]any{
-			"type": "claude",
+			"type": "claude", "plan_type": "team", "organization_uuid": "org", "claude_seat_tier": "team_tier_1",
 		},
 	}
 
@@ -339,6 +343,9 @@ func TestClaudeExecutorPrepareRequestAuthEmptyAccountUUIDInProfileFallback(t *te
 	accountUUID := claudeauth.ReadMetadataString(&prepared.Metadata, "account_uuid")
 	if accountUUID == "" {
 		t.Fatal("account_uuid is empty after fallback")
+	}
+	if _, retained := prepared.Metadata["claude_seat_tier"]; retained {
+		t.Fatal("synthetic account UUID bound an unverified seat")
 	}
 	if executor.ShouldPrepareRequestAuth(prepared) {
 		t.Fatal("ShouldPrepareRequestAuth() = true after identity was populated")
