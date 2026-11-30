@@ -1062,6 +1062,31 @@ func selectorContextForAvailableAuths(ctx context.Context, selector Selector, ro
 	return context.WithValue(ctx, prevalidatedAuthCandidatesKey{}, true)
 }
 
+func (m *Manager) boundAuthSwitchReasonLookup(ctx context.Context, model string, tried map[string]struct{}, now time.Time) boundAuthReasonLookupFunc {
+	if m == nil {
+		return nil
+	}
+	return func(authID string) string {
+		m.mu.RLock()
+		current := m.auths[authID]
+		if current != nil {
+			current = current.Clone()
+		}
+		m.mu.RUnlock()
+		if current == nil {
+			return "unavailable"
+		}
+		checkModel := m.selectionModelForAuth(current, model)
+		if _, wasTried := tried[authID]; wasTried {
+			if reason := classifyAuthUnavailableReason(ctx, current, checkModel, now); reason != "unavailable" {
+				return reason
+			}
+			return "failover"
+		}
+		return classifyAuthUnavailableReason(ctx, current, checkModel, now)
+	}
+}
+
 func (m *Manager) transientlyUnavailableSessionAffinityAuthIDs(ctx context.Context, selector Selector, affinityCandidates []*Auth, routeModel string, now time.Time, clientHeaders ...http.Header) map[string]struct{} {
 	affinity, ok := selector.(*SessionAffinitySelector)
 	if !ok || affinity == nil || (!affinity.rebindOnQuotaOnly && !affinity.rebindOnNever) || len(affinityCandidates) == 0 {
@@ -2602,6 +2627,9 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		}
 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
+		if hasAffinity && hasAccountSwitchCallback(opts.Metadata) {
+			selectorCtx = withBoundAuthReasonLookup(selectorCtx, m.boundAuthSwitchReasonLookup(ctx, model, effectiveTried, now))
+		}
 		if accountingAuths != nil {
 			selectorCtx = context.WithValue(selectorCtx, weightedAccountingPoolKey{}, accountingAuths)
 		}
@@ -3128,6 +3156,9 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		}
 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
+		if hasAffinity && hasAccountSwitchCallback(opts.Metadata) {
+			selectorCtx = withBoundAuthReasonLookup(selectorCtx, m.boundAuthSwitchReasonLookup(ctx, model, effectiveTried, now))
+		}
 		if accountingAuths != nil {
 			selectorCtx = context.WithValue(selectorCtx, weightedAccountingPoolKey{}, accountingAuths)
 		}

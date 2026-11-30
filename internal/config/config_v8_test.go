@@ -128,6 +128,29 @@ func TestV8ShutdownTimeoutParse(t *testing.T) {
 	}
 }
 
+func TestV8ExposeAccountHeadersParse(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{"v8 nested true", "requests:\n  expose-account-headers: true\n", true},
+		{"v8 nested false", "requests:\n  expose-account-headers: false\n", false},
+		{"legacy top-level true", "expose-account-headers: true\n", true},
+		{"absent defaults to false", "requests:\n  passthrough-headers: true\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := ParseConfigBytes([]byte(tc.raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.ExposeAccountHeaders != tc.want {
+				t.Fatalf("ExposeAccountHeaders = %v, want %v", cfg.ExposeAccountHeaders, tc.want)
+			}
+		})
+	}
+}
+
 func TestV8PresencePrecedenceAndCleanup(t *testing.T) {
 	for _, tc := range []struct {
 		name, raw string

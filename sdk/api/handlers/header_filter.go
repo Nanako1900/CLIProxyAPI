@@ -43,6 +43,9 @@ var cpaReservedResponseHeaders = map[string]struct{}{
 	"Access-Control-Allow-Origin":      {},
 	"Access-Control-Expose-Headers":    {},
 	"Access-Control-Max-Age":           {},
+	"X-Cpa-Account-Id":                 {},
+	"X-Cpa-Account-Switched":           {},
+	"X-Cpa-Switch-Reason":              {},
 	"X-Cpa-Trace-Id":                   {},
 }
 

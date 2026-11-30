@@ -394,6 +394,11 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 	setReasoningEffortMetadata(reqMeta, entryProtocol, normalizedModel, rawJSON)
 	setServiceTierMetadata(reqMeta, rawJSON)
 	setGenerateMetadata(reqMeta, rawJSON)
+	var accountHeaders *accountHeaderCapture
+	if !execOptions.InternalSource && ExposeAccountHeadersEnabled(h.CurrentConfig()) {
+		accountHeaders = &accountHeaderCapture{}
+		accountHeaders.attach(reqMeta)
+	}
 	payload := rawJSON
 	if len(payload) == 0 {
 		payload = nil
@@ -682,6 +687,9 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 	upstreamHeaders := downstreamHeadersAfterInterceptors(baseStreamHeaders, rawStreamHeaders, passthroughHeadersEnabled)
 	if upstreamHeaders == nil && (passthroughHeadersEnabled || streamInterceptorsActive) {
 		upstreamHeaders = make(http.Header)
+	}
+	if accountHeaders != nil {
+		upstreamHeaders = accountHeaders.applyHeaders(upstreamHeaders)
 	}
 	dataChan := make(chan []byte)
 	errChan := make(chan *interfaces.ErrorMessage, 1)
