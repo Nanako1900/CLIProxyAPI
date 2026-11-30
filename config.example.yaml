@@ -326,6 +326,11 @@ requests:
   # Default is false (disabled).
   passthrough-headers: false
 
+  # When true, emit CPA account routing headers (X-CPA-Account-Id, X-CPA-Account-Switched,
+  # and X-CPA-Switch-Reason on switch) on downstream inference responses.
+  # Works independently of passthrough-headers. Default is false (disabled).
+  expose-account-headers: false
+
   # When > 0, emit blank lines every N seconds for non-streaming responses to prevent idle timeouts.
   nonstream-keepalive-interval: 0
 

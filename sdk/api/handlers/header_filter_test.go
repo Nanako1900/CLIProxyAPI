@@ -16,6 +16,9 @@ func TestFilterUpstreamHeaders_RemovesConnectionScopedHeaders(t *testing.T) {
 	src.Set("X-Request-Id", "req-1")
 	src.Set("Set-Cookie", "session=secret")
 	src.Set("x-cpa-trace-id", "upstream-trace")
+	src.Set("x-cpa-account-id", "spoofed-account")
+	src.Set("x-cpa-account-switched", "1")
+	src.Set("x-cpa-switch-reason", "spoofed-reason")
 	src.Set("Access-Control-Expose-Headers", "upstream-header")
 
 	filtered := FilterUpstreamHeaders(src)
@@ -36,6 +39,9 @@ func TestFilterUpstreamHeaders_RemovesConnectionScopedHeaders(t *testing.T) {
 		"X-Hop-C",
 		"Set-Cookie",
 		"x-cpa-trace-id",
+		"x-cpa-account-id",
+		"x-cpa-account-switched",
+		"x-cpa-switch-reason",
 		"Access-Control-Expose-Headers",
 	}
 	for _, key := range blockedHeaderKeys {

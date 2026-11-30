@@ -1453,6 +1453,126 @@ func sessionAffinityTransientAuthIDsFromContext(ctx context.Context) map[string]
 	return authIDs
 }
 
+type boundAuthReasonLookupKey struct{}
+
+type boundAuthReasonLookupFunc func(authID string) string
+
+func withBoundAuthReasonLookup(ctx context.Context, lookup boundAuthReasonLookupFunc) context.Context {
+	if lookup == nil {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, boundAuthReasonLookupKey{}, lookup)
+}
+
+func hasAccountSwitchCallback(meta map[string]any) bool {
+	if len(meta) == 0 {
+		return false
+	}
+	cb, ok := meta[cliproxyexecutor.AccountSwitchCallbackMetadataKey].(func(bool, string))
+	return ok && cb != nil
+}
+
+func notifyAccountSwitch(meta map[string]any, switched bool, reason string) {
+	if len(meta) == 0 {
+		return
+	}
+	if cb, ok := meta[cliproxyexecutor.AccountSwitchCallbackMetadataKey].(func(bool, string)); ok && cb != nil {
+		cb(switched, strings.TrimSpace(reason))
+	}
+}
+
+func classifySwitchReasonFromError(err *Error) string {
+	if err == nil {
+		return ""
+	}
+	if isCreditBalanceTooLowResultError(err) {
+		return "quota_exhausted"
+	}
+	if isInvalidGrantResultError(err) {
+		return "auth_error"
+	}
+	switch statusCodeFromResult(err) {
+	case http.StatusTooManyRequests:
+		return "rate_limit"
+	case 529:
+		return "overloaded"
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return "auth_error"
+	case http.StatusPaymentRequired:
+		return "quota_exhausted"
+	default:
+		return ""
+	}
+}
+
+func classifyAuthUnavailableReason(ctx context.Context, auth *Auth, model string, now time.Time) string {
+	if auth == nil {
+		return "unavailable"
+	}
+	if auth.Disabled || auth.Status == StatusDisabled {
+		return "account_disabled"
+	}
+	if model != "" && len(auth.ModelStates) > 0 {
+		modelKey := canonicalModelLookupKey(model)
+		for stateModel, state := range auth.ModelStates {
+			if state == nil || canonicalModelLookupKey(stateModel) != modelKey {
+				continue
+			}
+			if state.Status == StatusDisabled {
+				return "account_disabled"
+			}
+			stateBlocked, _, _ := availabilityBlock(state.Unavailable, state.Quota.Exceeded, state.NextRetryAfter, state.Quota.NextRecoverAt, now)
+			if !stateBlocked {
+				continue
+			}
+			if reason := classifySwitchReasonFromError(state.LastError); reason != "" {
+				return reason
+			}
+			if state.Quota.Exceeded && (state.Quota.NextRecoverAt.IsZero() || state.Quota.NextRecoverAt.After(now)) {
+				return "quota_exhausted"
+			}
+			if !state.NextRetryAfter.IsZero() && state.NextRetryAfter.After(now) {
+				return "cooldown"
+			}
+		}
+	}
+	if hasUnauthorizedAuthFailure(auth) {
+		return "auth_error"
+	}
+	if exp, ok := auth.AccessTokenExpirationTimeForRequest(ctx); ok && !exp.IsZero() && !exp.After(now) {
+		return "auth_error"
+	}
+	if reason := classifySwitchReasonFromError(auth.LastError); reason != "" {
+		return reason
+	}
+	if auth.Quota.Exceeded && (auth.Quota.NextRecoverAt.IsZero() || auth.Quota.NextRecoverAt.After(now)) {
+		return "quota_exhausted"
+	}
+	if effectiveAuthForceUntil(auth).After(now) || auth.NextRetryAfter.After(now) || auth.credentialRetryAfter.After(now) {
+		return "cooldown"
+	}
+	return "unavailable"
+}
+
+func resolveBoundAuthSwitchReason(ctx context.Context, candidates []*Auth, model, boundAuthID string, now time.Time) string {
+	if ctx != nil {
+		if lookup, ok := ctx.Value(boundAuthReasonLookupKey{}).(boundAuthReasonLookupFunc); ok && lookup != nil {
+			if reason := strings.TrimSpace(lookup(boundAuthID)); reason != "" {
+				return reason
+			}
+		}
+	}
+	for _, candidate := range candidates {
+		if candidate != nil && candidate.ID == boundAuthID {
+			return classifyAuthUnavailableReason(ctx, candidate, model, now)
+		}
+	}
+	return "unavailable"
+}
+
 func shouldRebindSessionAffinityOnError(err *Error) bool {
 	if err == nil || shouldSkipCredentialCooldown(err) {
 		return false
@@ -1755,6 +1875,9 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		if auth == nil {
 			return nil, nil
 		}
+		if auth.ID != cachedAuthID {
+			notifyAccountSwitch(opts.Metadata, true, resolveBoundAuthSwitchReason(ctx, availabilityCandidates, model, cachedAuthID, now))
+		}
 		if s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, cachedAuthID, now) {
 			bind(cachedAuthID, false)
 			entry.Infof("session-affinity: cache hit but auth transiently unavailable, failover without rebinding | session=%s bound_auth=%s failover_auth=%s provider=%s model=%s", truncateSessionID(primaryID), cachedAuthID, auth.ID, provider, model)
@@ -1788,6 +1911,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		}
 	}
 
+	var fallbackSwitchedFrom string
 	if fallbackKey != "" {
 		if cachedAuthID, ok := s.cache.Get(fallbackKey); ok {
 			for _, auth := range available {
@@ -1817,9 +1941,15 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 				if auth == nil {
 					return nil, nil
 				}
+				if auth.ID != cachedAuthID {
+					notifyAccountSwitch(opts.Metadata, true, resolveBoundAuthSwitchReason(ctx, availabilityCandidates, model, cachedAuthID, now))
+				}
 				bind(cachedAuthID, false)
 				entry.Infof("session-affinity: fallback cache hit but auth transiently unavailable, failover without rebinding | session=%s fallback=%s bound_auth=%s failover_auth=%s provider=%s model=%s", truncateSessionID(primaryID), truncateSessionID(fallbackID), cachedAuthID, auth.ID, provider, model)
 				return auth, nil
+			}
+			if !isSubagent && !isFork {
+				fallbackSwitchedFrom = cachedAuthID
 			}
 		}
 	}
@@ -1833,6 +1963,9 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	}
 	if auth == nil {
 		return nil, nil
+	}
+	if fallbackSwitchedFrom != "" && auth.ID != fallbackSwitchedFrom {
+		notifyAccountSwitch(opts.Metadata, true, resolveBoundAuthSwitchReason(ctx, availabilityCandidates, model, fallbackSwitchedFrom, now))
 	}
 	bind(auth.ID, true)
 	if isFork && fallbackID != "" {
@@ -1877,6 +2010,7 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 	}
 
 	var preservedAuthID string
+	var matchedBoundAuthID string
 	if match, ok := s.matcher.MatchFingerprintsWithContext(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength); ok {
 		for _, auth := range available {
 			if auth == nil || auth.ID != match.AuthID {
@@ -1919,6 +2053,7 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 			picked, errPick := s.pickWithAffinityReservation(ctx, provider, model, opts, available, auth, reservation)
 			return picked, true, errPick
 		}
+		matchedBoundAuthID = match.AuthID
 		if !match.IsFork && s.rebindOnNever && !planExcludesBinding(ctx, match.AuthID) {
 			if bindRes := s.matcher.BindFingerprintsWithContext(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, match.AuthID); bindRes.SessionID != "" {
 				opts.Metadata[cliproxyexecutor.LCPAffinitySessionIDMetadataKey] = bindRes.SessionID
@@ -1962,6 +2097,9 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 	}
 	if auth == nil {
 		return nil, true, &Error{Code: "auth_not_found", Message: "selector returned no auth"}
+	}
+	if matchedBoundAuthID != "" && auth.ID != matchedBoundAuthID {
+		notifyAccountSwitch(opts.Metadata, true, resolveBoundAuthSwitchReason(ctx, availabilityCandidates, model, matchedBoundAuthID, now))
 	}
 	bindAuthID := auth.ID
 	if preservedAuthID != "" {

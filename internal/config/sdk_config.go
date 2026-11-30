@@ -108,6 +108,11 @@ type SDKConfig struct {
 	// Default is false (disabled).
 	PassthroughHeaders bool `yaml:"passthrough-headers" json:"passthrough-headers"`
 
+	// ExposeAccountHeaders controls whether CPA emits account routing headers
+	// (X-CPA-Account-Id, X-CPA-Account-Switched, X-CPA-Switch-Reason) on
+	// downstream inference responses. Default is false (disabled).
+	ExposeAccountHeaders bool `yaml:"expose-account-headers" json:"expose-account-headers"`
+
 	// Streaming configures server-side streaming behavior (keep-alives and safe bootstrap retries).
 	Streaming StreamingConfig `yaml:"streaming" json:"streaming"`
 
