@@ -18,7 +18,7 @@ func TestClaudeTeamSeatFileReloadAndRelogin(t *testing.T) {
 			p := new(claude.OAuthProfile)
 			p.Account.UUID = "account"
 			p.Organization.UUID = org
-			p.Organization.Type = "claude_team"
+			p.Organization.OrganizationType = "claude_team"
 			p.Organization.SeatTier = tier
 			p.ApplyTo(&data)
 		}
