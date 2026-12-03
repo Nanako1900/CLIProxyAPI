@@ -1439,10 +1439,11 @@ observability:
     # Default: 60. Max: 3600.
     redis-usage-queue-retention-seconds: 60
 
-    # Durable upstream-account token values, independent of the in-memory queue.
-    # See docs/usage-accounting.md. Standalone mode only; Home owns its accounting.
+    # Durable upstream-account spending ledger, independent of the in-memory queue.
+    # Enabled by default in standalone mode; Home owns its accounting.
+    # See docs/usage-accounting.md.
     accounting:
-      enabled: false
+      enabled: true
       # Defaults to usage.db under auth-dir. Use a persistent volume in containers.
       path: ""
       # Request details expire; lifetime totals, daily totals, and deduplication remain.
@@ -1453,11 +1454,15 @@ observability:
       #   "replacement-credential-auth-index": "my-account"
       # Optional exact model-name mapping to the pricing catalog.
       # model-aliases:
-      #   "custom-model-name": "gpt-4o"
+      #   "custom-model-name": "gpt-6.2-sol"
+      # Optional provider or pool_id mapping to MeowAPI channel groups (used when a model spans multiple groups).
+      # channel-groups:
+      #   "claude": "Claude Max"
+      #   "kiro": "Kiro 企业"
       pricing:
-        # An embedded catalog is available offline; failed refreshes retain old prices.
-        source-url: "https://basellm.github.io/llm-metadata/api/newapi/ratio_config-v1-base.json"
-        refresh-interval: "24h"
+        # An embedded MeowAPI catalog is available offline; failed refreshes retain old prices.
+        source-url: "https://www.meowapi.dev/api/pricing"
+        refresh-interval: "1h"
 
   # Enable pprof HTTP debug server (host:port). Keep it bound to localhost for safety.
   pprof:

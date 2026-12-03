@@ -10,13 +10,14 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	"go.etcd.io/bbolt"
 )
 
 func openTestStore(t *testing.T, path string) *Store {
 	t.Helper()
-	s, errOpen := Open(path, config.UsageAccountingConfig{Enabled: true})
+	s, errOpen := Open(path, config.UsageAccountingConfig{Enabled: config.BoolPtr(true)})
 	if errOpen != nil {
 		t.Fatal(errOpen)
 	}
@@ -135,7 +136,7 @@ func TestLedgerSnapshotsFiltersFailuresAndRetention(t *testing.T) {
 		t.Fatal(errEvents, n, events)
 	}
 	s.mu.Lock()
-	s.nowFunc = func() time.Time { return time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC) }
+	s.nowFunc = func() time.Time { return time.Now().UTC().AddDate(0, 0, 31) }
 	s.mu.Unlock()
 	if errPrune := s.Prune(); errPrune != nil {
 		t.Fatal(errPrune)
@@ -224,7 +225,7 @@ func TestTotalsRejectOverflowWithoutChangingHistory(t *testing.T) {
 }
 
 func TestLedgerExplicitBindingsAndModelAliases(t *testing.T) {
-	cfg := config.UsageAccountingConfig{Enabled: true, AccountBindings: map[string]string{"old-credential": "stable", "new-credential": "stable"}, ModelAliases: map[string]string{"upstream-alias": "gpt-4o"}}
+	cfg := config.UsageAccountingConfig{Enabled: config.BoolPtr(true), AccountBindings: map[string]string{"old-credential": "stable", "new-credential": "stable"}, ModelAliases: map[string]string{"upstream-alias": "gpt-6.2-sol"}}
 	s, errOpen := Open(filepath.Join(t.TempDir(), "usage.db"), cfg)
 	if errOpen != nil {
 		t.Fatal(errOpen)
@@ -249,7 +250,86 @@ func TestLedgerExplicitBindingsAndModelAliases(t *testing.T) {
 		t.Fatal(accounts, n, errAccounts)
 	}
 	events, n, errEvents := s.Events(accounts[0].ID, Query{})
-	if errEvents != nil || n != 2 || events[0].PricingModel != "gpt-4o" || events[0].Valuation.Status != "priced" {
+	if errEvents != nil || n != 2 || events[0].PricingModel != "gpt-6.2-sol" || events[0].Valuation.Status != "priced" {
 		t.Fatal(events, n, errEvents)
 	}
+}
+
+func TestLedgerEnsureAccountsPersistsAddedAtAndLookup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.db")
+	s := openTestStore(t, path)
+	addedTime := time.Date(2026, 12, 1, 8, 30, 0, 0, time.UTC)
+	auth := &cliproxyauth.Auth{
+		ID:        "claude-main.json",
+		FileName:  "claude-main.json",
+		Provider:  "claude",
+		Label:     "claude-main.json",
+		CreatedAt: addedTime,
+		Metadata:  map[string]any{"account_id": "acct-stable-123"},
+	}
+	if errEnsure := s.EnsureAccounts([]*cliproxyauth.Auth{auth}); errEnsure != nil {
+		t.Fatal(errEnsure)
+	}
+
+	// Simulate an OAuth token refresh bumping CreatedAt / file ModTime later.
+	refreshedAuth := &cliproxyauth.Auth{
+		ID:        "claude-main.json",
+		FileName:  "claude-main.json",
+		Provider:  "claude",
+		Label:     "claude-main.json",
+		CreatedAt: addedTime.Add(48 * time.Hour),
+		Metadata:  map[string]any{"account_id": "acct-stable-123"},
+	}
+	if errEnsure := s.EnsureAccounts([]*cliproxyauth.Auth{refreshedAuth}); errEnsure != nil {
+		t.Fatal(errEnsure)
+	}
+
+	lookedUp, currency, errLookup := s.LookupAccounts([]*cliproxyauth.Auth{refreshedAuth})
+	if errLookup != nil || currency != "CNY" {
+		t.Fatalf("lookup failed: %v currency=%q", errLookup, currency)
+	}
+	acc, ok := lookedUp[AuthLookupKey(refreshedAuth)]
+	if !ok {
+		t.Fatalf("missing ensured account in lookup")
+	}
+	if !acc.AddedAt.Equal(addedTime) {
+		t.Fatalf("AddedAt overwritten after refresh: got %v, want %v", acc.AddedAt, addedTime)
+	}
+	assertUSD(t, acc.Totals.TotalUSD, "0")
+
+	// Record a claude-opus-5-5 usage event and verify it merges into the same ensured account.
+	accountKey, accountLabel := IdentityForAuth(refreshedAuth)
+	rec := usage.Record{
+		RequestID:    "exec-claude-1",
+		AuthID:       refreshedAuth.ID,
+		AuthIndex:    refreshedAuth.Index,
+		AccountKey:   accountKey,
+		AccountLabel: accountLabel,
+		Provider:     "claude",
+		Model:        "claude-opus-5-5",
+		RequestedAt:  addedTime.Add(2 * time.Hour),
+		Detail: usage.Detail{
+			Reported:       true,
+			InputTokens:    1_000_000,
+			OutputTokens:   1_000_000,
+			TokenBreakdown: usage.NewSubsetTokenBreakdown(1_000_000, 0, 0, 1_000_000, 0, 0),
+		},
+	}
+	if errRecord := s.Record(context.Background(), rec); errRecord != nil {
+		t.Fatal(errRecord)
+	}
+	if errProcess := s.ProcessPending(); errProcess != nil {
+		t.Fatal(errProcess)
+	}
+	lookedUp, _, errLookup = s.LookupAccounts([]*cliproxyauth.Auth{refreshedAuth})
+	if errLookup != nil {
+		t.Fatal(errLookup)
+	}
+	acc = lookedUp[AuthLookupKey(refreshedAuth)]
+	if !acc.AddedAt.Equal(addedTime) || acc.Totals.Executions != 1 {
+		t.Fatalf("unexpected account state after usage: %+v", acc)
+	}
+	// Claude Max (1.0): 1M*4 + 1M*20 = 24 CNY.
+	assertUSD(t, acc.Totals.TotalUSD, "24")
+	assertUSD(t, acc.Totals.OutputUSD, "20")
 }

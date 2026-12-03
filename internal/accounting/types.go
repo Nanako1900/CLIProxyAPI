@@ -17,6 +17,7 @@ type Event struct {
 	AuthID            string               `json:"auth_id,omitempty"`
 	AuthIndex         string               `json:"auth_index,omitempty"`
 	Provider          string               `json:"provider"`
+	PoolID            string               `json:"pool_id,omitempty"`
 	Model             string               `json:"model"`
 	Alias             string               `json:"alias,omitempty"`
 	UpstreamModel     string               `json:"upstream_model,omitempty"`
@@ -34,6 +35,8 @@ type Event struct {
 	Cache12h          int64                `json:"cache_creation_12h_tokens,omitempty"`
 	AudioInput        int64                `json:"audio_input_tokens,omitempty"`
 	AudioOutput       int64                `json:"audio_output_tokens,omitempty"`
+	ImageInput        int64                `json:"image_input_tokens,omitempty"`
+	ImageCacheRead    int64                `json:"image_cache_read_tokens,omitempty"`
 	ImageOutput       int64                `json:"image_output_tokens,omitempty"`
 	ImageCount        int64                `json:"image_count,omitempty"`
 	Valuation         Valuation            `json:"valuation"`
@@ -110,8 +113,10 @@ type Account struct {
 	Provider  string    `json:"provider"`
 	Label     string    `json:"label"`
 	AuthIndex string    `json:"auth_index,omitempty"`
-	FirstSeen time.Time `json:"first_seen"`
-	LastSeen  time.Time `json:"last_seen"`
+	Currency  string    `json:"currency,omitempty"`
+	AddedAt   time.Time `json:"added_at,omitempty"`
+	FirstSeen time.Time `json:"first_seen,omitempty"`
+	LastSeen  time.Time `json:"last_seen,omitempty"`
 	Totals    Totals    `json:"totals"`
 }
 
@@ -125,6 +130,7 @@ type DailyTotal struct {
 type Status struct {
 	Enabled        bool      `json:"enabled"`
 	Available      bool      `json:"available"`
+	Currency       string    `json:"currency,omitempty"`
 	StartedAt      time.Time `json:"started_at"`
 	Pending        int       `json:"pending_events"`
 	LastError      string    `json:"last_error,omitempty"`

@@ -15,6 +15,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/accounting"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -131,6 +132,11 @@ func (h *Handler) ListAuthFiles(c *gin.Context) {
 	auths := h.authManager.List()
 	observedAt := time.Now().UTC()
 	cooldownsKnown := !h.authManager.HomeEnabled()
+	var usageAccounts map[string]accounting.Account
+	var usageCurrency string
+	if quota.v8 {
+		usageAccounts, usageCurrency = h.lookupAuthUsageAccounting(auths)
+	}
 	if pagination.enabled {
 		matching := make([]*coreauth.Auth, 0, len(auths))
 		for _, auth := range auths {
@@ -151,6 +157,11 @@ func (h *Handler) ListAuthFiles(c *gin.Context) {
 				if cooldownsKnown {
 					entry["cooldowns"] = coreauth.CooldownSnapshotForAuth(auth, observedAt)
 				}
+				if quota.v8 {
+					if spending := buildUsageAccountingPayload(auth, usageAccounts, usageCurrency); spending != nil {
+						entry["usage_accounting"] = spending
+					}
+				}
 				files = append(files, entry)
 			}
 		}
@@ -166,6 +177,11 @@ func (h *Handler) ListAuthFiles(c *gin.Context) {
 			entry["cooldowns"] = nil
 			if cooldownsKnown {
 				entry["cooldowns"] = coreauth.CooldownSnapshotForAuth(auth, observedAt)
+			}
+			if quota.v8 {
+				if spending := buildUsageAccountingPayload(auth, usageAccounts, usageCurrency); spending != nil {
+					entry["usage_accounting"] = spending
+				}
 			}
 			files = append(files, entry)
 		}

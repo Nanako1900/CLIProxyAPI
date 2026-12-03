@@ -9,13 +9,28 @@ import (
 
 // UsageAccountingConfig controls the durable upstream-account usage ledger.
 // Its switch is independent of the transient usage queue.
+// When Enabled is omitted (nil), accounting is enabled by default.
 type UsageAccountingConfig struct {
-	Enabled             bool               `yaml:"enabled" json:"enabled"`
+	Enabled             *bool              `yaml:"enabled,omitempty" json:"enabled,omitempty"`
 	Path                string             `yaml:"path,omitempty" json:"path,omitempty"`
 	DetailRetentionDays int                `yaml:"detail-retention-days,omitempty" json:"detail-retention-days,omitempty"`
 	AccountBindings     map[string]string  `yaml:"account-bindings,omitempty" json:"account-bindings,omitempty"`
 	ModelAliases        map[string]string  `yaml:"model-aliases,omitempty" json:"model-aliases,omitempty"`
+	ChannelGroups       map[string]string  `yaml:"channel-groups,omitempty" json:"channel-groups,omitempty"`
 	Pricing             UsagePricingConfig `yaml:"pricing,omitempty" json:"pricing,omitempty"`
+}
+
+// IsEnabled reports whether durable usage accounting is enabled (defaults to true when unset).
+func (c UsageAccountingConfig) IsEnabled() bool {
+	if c.Enabled == nil {
+		return true
+	}
+	return *c.Enabled
+}
+
+// BoolPtr returns a pointer to v for configuring optional boolean settings.
+func BoolPtr(v bool) *bool {
+	return &v
 }
 
 type UsagePricingConfig struct {
@@ -47,6 +62,11 @@ func (c UsageAccountingConfig) Validate() error {
 	for key, value := range c.ModelAliases {
 		if strings.TrimSpace(key) == "" || strings.TrimSpace(value) == "" {
 			return fmt.Errorf("usage accounting model-aliases must contain non-empty model names")
+		}
+	}
+	for key, value := range c.ChannelGroups {
+		if strings.TrimSpace(key) == "" || strings.TrimSpace(value) == "" {
+			return fmt.Errorf("usage accounting channel-groups must contain non-empty channel names")
 		}
 	}
 	return nil
