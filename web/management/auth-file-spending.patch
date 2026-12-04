@@ -1,0 +1,340 @@
+diff --git a/src/features/authFiles/components/AuthFileCard.module.scss b/src/features/authFiles/components/AuthFileCard.module.scss
+index 0c90b99..f846576 100644
+--- a/src/features/authFiles/components/AuthFileCard.module.scss
++++ b/src/features/authFiles/components/AuthFileCard.module.scss
+@@ -380,6 +380,65 @@
+   color: var(--text-secondary);
+ }
+ 
++/* ---------- Lifetime spending row ---------- */
++
++.spendingRow {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 8px;
++  padding: 5px 8px;
++  border-radius: 6px;
++  border: 1px solid color-mix(in srgb, var(--border-color) 72%, transparent);
++  background: color-mix(in srgb, var(--bg-secondary, var(--bg-primary)) 65%, transparent);
++  font-family: $font-mono;
++  font-variant-numeric: tabular-nums;
++}
++
++.spendingMeta {
++  display: inline-flex;
++  align-items: baseline;
++  gap: 6px;
++  min-width: 0;
++}
++
++.spendingLabel {
++  font-size: 10px;
++  font-weight: 700;
++  letter-spacing: 0.08em;
++  text-transform: uppercase;
++  color: var(--text-tertiary);
++  white-space: nowrap;
++}
++
++.spendingSince {
++  font-size: 10.5px;
++  color: var(--text-quaternary);
++  white-space: nowrap;
++}
++
++.spendingValues {
++  display: inline-flex;
++  align-items: baseline;
++  gap: 6px;
++  flex-shrink: 0;
++}
++
++.spendingAmount {
++  font-size: 12.5px;
++  font-weight: 700;
++  color: var(--text-tertiary);
++}
++
++.spendingLive {
++  color: var(--primary-active, var(--primary-color));
++}
++
++.spendingTokens {
++  font-size: 10.5px;
++  color: var(--text-tertiary);
++}
++
+ /* ---------- 元数据行：size · modified · priority · WRR weight ---------- */
+ 
+ .metaRow {
+diff --git a/src/features/authFiles/components/AuthFileCard.tsx b/src/features/authFiles/components/AuthFileCard.tsx
+index 7360c65..10c0521 100644
+--- a/src/features/authFiles/components/AuthFileCard.tsx
++++ b/src/features/authFiles/components/AuthFileCard.tsx
+@@ -30,6 +30,12 @@ import {
+   type ResolvedTheme,
+ } from '@/features/authFiles/constants';
+ import { resolveAuthFileCardErrorPreview } from '@/services/api/authFileErrors';
++import {
++  formatAuthFileCost,
++  formatCompactTokens,
++  formatShortIsoDate,
++  parseCostAmount,
++} from '@/services/api/authFileSpending';
+ import { deriveAuthFileIdentity } from '@/features/authFiles/identity';
+ import { resolveAuthFileQuotaType } from '@/features/authFiles/logic';
+ import type { AuthFileStatusBarData } from '@/features/authFiles/hooks/useAuthFilesStatusBarCache';
+@@ -121,6 +127,27 @@ export function AuthFileCard(props: AuthFileCardProps) {
+   const priorityValue = Number.isSafeInteger(file.priority) ? file.priority : undefined;
+   const weightValue = Number.isSafeInteger(file.weight) ? file.weight : undefined;
+   const noteValue = typeof file.note === 'string' ? file.note.trim() : '';
++  const spending = file.usageAccounting;
++  const spendingAmount = spending ? parseCostAmount(spending.totalCost) : 0;
++  const spendingTotalFormatted = spending
++    ? formatAuthFileCost(spending.totalCost, spending.currency)
++    : '';
++  const spendingOutputFormatted = spending
++    ? formatAuthFileCost(spending.outputCost, spending.currency)
++    : '';
++  const spendingTotalTokens = spending ? spending.inputTokens + spending.outputTokens : 0;
++  const spendingAddedDate = spending ? formatShortIsoDate(spending.addedAt ?? spending.firstSeen) : '';
++  const spendingTooltip = spending
++    ? t('auth_files.spending_tooltip', {
++        total: spendingTotalFormatted,
++        output: spendingOutputFormatted,
++        executions: spending.executions,
++        inputTokens: spending.inputTokens.toLocaleString(),
++        outputTokens: spending.outputTokens.toLocaleString(),
++        cacheReadTokens: spending.cacheReadTokens.toLocaleString(),
++        since: spendingAddedDate || '-',
++      })
++    : '';
+   // Lead with account identity and use the file name as secondary text.
+   const identity = deriveAuthFileIdentity(file);
+   const siwcExpires = file.siwcExpiresAt
+@@ -252,6 +279,33 @@ export function AuthFileCard(props: AuthFileCardProps) {
+         <ProviderStatusBar statusData={statusData} styles={styles} />
+       </div>
+ 
++      {spending && (
++        <div className={styles.spendingRow} title={spendingTooltip}>
++          <span className={styles.spendingMeta}>
++            <span className={styles.spendingLabel}>{t('auth_files.spending_label')}</span>
++            {!compact && spendingAddedDate && (
++              <span className={styles.spendingSince}>
++                {t('auth_files.spending_since', { date: spendingAddedDate })}
++              </span>
++            )}
++          </span>
++          <span className={styles.spendingValues}>
++            <span
++              className={`${styles.spendingAmount} ${spendingAmount > 0 ? styles.spendingLive : ''}`}
++            >
++              {spendingTotalFormatted}
++            </span>
++            {spendingTotalTokens > 0 && (
++              <span className={styles.spendingTokens}>
++                {t('auth_files.spending_tokens_short', {
++                  tokens: formatCompactTokens(spendingTotalTokens),
++                })}
++              </span>
++            )}
++          </span>
++        </div>
++      )}
++
+       <div className={styles.metaRow}>
+         <span title={t('auth_files.file_size')}>{file.size ? formatFileSize(file.size) : '-'}</span>
+         <span className={styles.metaDivider} aria-hidden="true">
+diff --git a/src/i18n/locales/en.json b/src/i18n/locales/en.json
+index d5b8b59..cfc6d9c 100644
+--- a/src/i18n/locales/en.json
++++ b/src/i18n/locales/en.json
+@@ -505,7 +505,11 @@
+     "error_phase_stream": "Stream",
+     "error_phase_prepare": "Prepare",
+     "error_phase_refresh": "Refresh",
+-    "error_phase_count_tokens": "Count tokens"
++    "error_phase_count_tokens": "Count tokens",
++    "spending_label": "Spent",
++    "spending_since": "since {{date}}",
++    "spending_tokens_short": "{{tokens}} tok",
++    "spending_tooltip": "Lifetime spent: {{total}} (output {{output}})\nExecutions: {{executions}} · Since: {{since}}\nTokens: in {{inputTokens}} · out {{outputTokens}} · cache read {{cacheReadTokens}}"
+   },
+   "antigravity_subscription": {
+     "plan_unknown": "Unknown",
+diff --git a/src/i18n/locales/ko.json b/src/i18n/locales/ko.json
+index c1a2286..ffe3896 100644
+--- a/src/i18n/locales/ko.json
++++ b/src/i18n/locales/ko.json
+@@ -505,7 +505,11 @@
+     "error_phase_stream": "스트림",
+     "error_phase_prepare": "준비",
+     "error_phase_refresh": "갱신",
+-    "error_phase_count_tokens": "토큰 계산"
++    "error_phase_count_tokens": "토큰 계산",
++    "spending_label": "누적 비용",
++    "spending_since": "{{date}}부터",
++    "spending_tokens_short": "{{tokens}} tok",
++    "spending_tooltip": "누적 사용 비용: {{total}} (출력 {{output}})\n호출 수: {{executions}} · 추가일: {{since}}\n토큰: 입력 {{inputTokens}} · 출력 {{outputTokens}} · 캐시 읽기 {{cacheReadTokens}}"
+   },
+   "antigravity_subscription": {
+     "plan_unknown": "알 수 없음",
+diff --git a/src/i18n/locales/ru.json b/src/i18n/locales/ru.json
+index 802ef10..98e4f27 100644
+--- a/src/i18n/locales/ru.json
++++ b/src/i18n/locales/ru.json
+@@ -508,7 +508,11 @@
+     "error_phase_stream": "Поток",
+     "error_phase_prepare": "Подготовка",
+     "error_phase_refresh": "Обновление",
+-    "error_phase_count_tokens": "Подсчет токенов"
++    "error_phase_count_tokens": "Подсчет токенов",
++    "spending_label": "Расход",
++    "spending_since": "с {{date}}",
++    "spending_tokens_short": "{{tokens}} ток",
++    "spending_tooltip": "Всего потрачено: {{total}} (вывод {{output}})\nВызовов: {{executions}} · Добавлен: {{since}}\nТокены: вход {{inputTokens}} · выход {{outputTokens}} · чтение кэша {{cacheReadTokens}}"
+   },
+   "antigravity_subscription": {
+     "plan_unknown": "Неизвестно",
+diff --git a/src/i18n/locales/tr.json b/src/i18n/locales/tr.json
+index 108d140..8a2a6ae 100644
+--- a/src/i18n/locales/tr.json
++++ b/src/i18n/locales/tr.json
+@@ -505,7 +505,11 @@
+     "error_phase_stream": "Akış",
+     "error_phase_prepare": "Hazırlık",
+     "error_phase_refresh": "Yenileme",
+-    "error_phase_count_tokens": "Token sayımı"
++    "error_phase_count_tokens": "Token sayımı",
++    "spending_label": "Harcama",
++    "spending_since": "{{date}} tarihinden",
++    "spending_tokens_short": "{{tokens}} tok",
++    "spending_tooltip": "Toplam harcama: {{total}} (çıktı {{output}})\nİstek: {{executions}} · Eklenme: {{since}}\nToken: giriş {{inputTokens}} · çıkış {{outputTokens}} · önbellek okuma {{cacheReadTokens}}"
+   },
+   "antigravity_subscription": {
+     "plan_unknown": "Bilinmiyor",
+diff --git a/src/i18n/locales/vi.json b/src/i18n/locales/vi.json
+index c296ab0..d928987 100644
+--- a/src/i18n/locales/vi.json
++++ b/src/i18n/locales/vi.json
+@@ -505,7 +505,11 @@
+     "error_phase_stream": "Luồng",
+     "error_phase_prepare": "Chuẩn bị",
+     "error_phase_refresh": "Làm mới",
+-    "error_phase_count_tokens": "Đếm token"
++    "error_phase_count_tokens": "Đếm token",
++    "spending_label": "Chi tiêu",
++    "spending_since": "từ {{date}}",
++    "spending_tokens_short": "{{tokens}} tok",
++    "spending_tooltip": "Tổng chi tiêu: {{total}} (đầu ra {{output}})\nLượt gọi: {{executions}} · Ngày thêm: {{since}}\nToken: đầu vào {{inputTokens}} · đầu ra {{outputTokens}} · đọc cache {{cacheReadTokens}}"
+   },
+   "antigravity_subscription": {
+     "plan_unknown": "Không rõ",
+diff --git a/src/i18n/locales/zh-CN.json b/src/i18n/locales/zh-CN.json
+index 141f29e..ce8cbe7 100644
+--- a/src/i18n/locales/zh-CN.json
++++ b/src/i18n/locales/zh-CN.json
+@@ -503,7 +503,11 @@
+     "error_phase_stream": "流式",
+     "error_phase_prepare": "准备",
+     "error_phase_refresh": "刷新",
+-    "error_phase_count_tokens": "Token 计数"
++    "error_phase_count_tokens": "Token 计数",
++    "spending_label": "累计花费",
++    "spending_since": "自 {{date}}",
++    "spending_tokens_short": "{{tokens}} tok",
++    "spending_tooltip": "自加入以来累计花费：{{total}}（输出 {{output}}）\n调用次数：{{executions}} · 加入日期：{{since}}\nToken：输入 {{inputTokens}} · 输出 {{outputTokens}} · 缓存读 {{cacheReadTokens}}"
+   },
+   "antigravity_subscription": {
+     "plan_unknown": "未知",
+diff --git a/src/i18n/locales/zh-TW.json b/src/i18n/locales/zh-TW.json
+index 6212d1d..367d335 100644
+--- a/src/i18n/locales/zh-TW.json
++++ b/src/i18n/locales/zh-TW.json
+@@ -503,7 +503,11 @@
+     "error_phase_stream": "串流",
+     "error_phase_prepare": "準備",
+     "error_phase_refresh": "重新整理",
+-    "error_phase_count_tokens": "Token 計數"
++    "error_phase_count_tokens": "Token 計數",
++    "spending_label": "累計花費",
++    "spending_since": "自 {{date}}",
++    "spending_tokens_short": "{{tokens}} tok",
++    "spending_tooltip": "自加入以來累計花費：{{total}}（輸出 {{output}}）\n呼叫次數：{{executions}} · 加入日期：{{since}}\nToken：輸入 {{inputTokens}} · 輸出 {{outputTokens}} · 快取讀取 {{cacheReadTokens}}"
+   },
+   "antigravity_subscription": {
+     "plan_unknown": "未知",
+diff --git a/src/services/api/authFiles.ts b/src/services/api/authFiles.ts
+index 0ff18d9..3c7a0f1 100644
+--- a/src/services/api/authFiles.ts
++++ b/src/services/api/authFiles.ts
+@@ -20,6 +20,7 @@ import {
+   normalizeAuthFileErrorSummary,
+   normalizeAuthFileRefreshError,
+ } from './authFileErrors';
++import { normalizeAuthFileUsageAccounting } from './authFileSpending';
+ 
+ type AuthFileStatusResponse = { status: string; disabled: boolean };
+ export type AuthFileLookup = { name: string; authIndex?: string };
+@@ -297,6 +298,9 @@ const normalizeAuthFileEntry = (
+   const tosAppealUrl = readTextField(entry, 'tos_appeal_url') || readTextField(entry, 'tosAppealUrl');
+   const tosAppealUrlText =
+     readTextField(entry, 'tos_appeal_url_text') || readTextField(entry, 'tosAppealUrlText');
++  const usageAccounting = normalizeAuthFileUsageAccounting(
++    entry['usage_accounting'] ?? entry.usageAccounting
++  );
+ 
+   return {
+     ...entry,
+@@ -305,6 +309,7 @@ const normalizeAuthFileEntry = (
+     siwcBound: entry.siwc_bound === true,
+     siwcExpiresAt: readTextField(entry, 'siwc_expires_at') || undefined,
+     cooldownSnapshot: normalizeAuthFileCooldowns(entry.cooldowns, observedAt, receivedAtMs),
++    ...(usageAccounting ? { usageAccounting } : {}),
+     runtimeOnly: readRuntimeOnlyField(entry),
+     authIndex: normalizeRecentRequestAuthIndex(entry['auth_index'] ?? entry.authIndex),
+     ...(supportsQuota !== undefined ? { supportsQuota } : {}),
+diff --git a/src/types/authFile.ts b/src/types/authFile.ts
+index 45d3035..ee4afa4 100644
+--- a/src/types/authFile.ts
++++ b/src/types/authFile.ts
+@@ -55,6 +55,28 @@ export interface AuthFileRefreshError {
+   message: string;
+ }
+ 
++export interface AuthFileUsageAccounting {
++  accountUid?: string;
++  currency: string;
++  addedAt?: string;
++  firstSeen?: string;
++  lastSeen?: string;
++  totalCost: string;
++  outputCost: string;
++  executions: number;
++  success: number;
++  failed: number;
++  inputTokens: number;
++  outputTokens: number;
++  reasoningTokens: number;
++  cacheReadTokens: number;
++  cacheWriteTokens: number;
++  pricedEvents: number;
++  partialEvents: number;
++  unpricedEvents: number;
++  missingUsageEvents: number;
++}
++
+ export interface AuthFileItem {
+   name: string;
+   siwcBindSupported?: boolean;
+@@ -104,6 +126,8 @@ export interface AuthFileItem {
+   recentRequests?: RecentRequestBucket[];
+   /** Absent on older servers. Never interpreted as credential health. */
+   cooldownSnapshot?: AuthFileCooldownSnapshot;
++  /** Durable lifetime spending and token totals since account addition. */
++  usageAccounting?: AuthFileUsageAccounting;
+   [key: string]: unknown;
+ }
+ 

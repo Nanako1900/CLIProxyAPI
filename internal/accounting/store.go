@@ -3,7 +3,6 @@ package accounting
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/gob"
 	"fmt"
 	"os"
@@ -14,12 +13,15 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	log "github.com/sirupsen/logrus"
 	"go.etcd.io/bbolt"
 )
 
 var bucketNames = []string{"meta", "identities", "accounts", "events", "dedup", "pending", "daily", "prices", "account-events"}
+
+const legacyBuiltinPriceSource = "builtin:https://basellm.github.io/llm-metadata/api/newapi/ratio_config-v1-base.json"
 
 type Store struct {
 	mu         sync.RWMutex
@@ -101,9 +103,13 @@ func Open(path string, cfg config.UsageAccountingConfig) (*Store, error) {
 			if errDecode := decode(tx.Bucket([]byte("prices")).Get(version), &s.current); errDecode != nil {
 				return errDecode
 			}
-			return nil
+			// Upgrade ledgers still pinned to the previous legacy builtin catalog
+			// to the embedded MeowAPI catalog while keeping old snapshots intact.
+			if s.current.Source != legacyBuiltinPriceSource {
+				return nil
+			}
 		}
-		snapshot, rules, errParse := parsePrices(builtinPrices, "builtin:"+DefaultPriceURL, time.Date(2026, 11, 9, 0, 0, 0, 0, time.UTC))
+		snapshot, rules, errParse := parsePrices(builtinPrices, "builtin:"+DefaultPriceURL, time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC))
 		if errParse != nil {
 			return errParse
 		}
@@ -144,7 +150,7 @@ func (s *Store) Record(_ context.Context, record usage.Record) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.db == nil || !s.cfg.Enabled {
+	if s.db == nil || !s.cfg.IsEnabled() {
 		return nil
 	}
 	if strings.TrimSpace(record.RequestID) == "" {
@@ -158,7 +164,26 @@ func (s *Store) Record(_ context.Context, record usage.Record) error {
 			params[k] = v
 		}
 	}
-	event := Event{ID: record.RequestID, ParentExecutionID: record.ParentExecutionID, TraceID: record.TraceID, AuthID: record.AuthID, AuthIndex: record.AuthIndex, Provider: record.Provider, Model: record.Model, Alias: record.Alias, UpstreamModel: record.UpstreamModel, ResponseModel: record.ResponseModel, RequestedAt: record.RequestedAt, RecordedAt: now, Failed: record.Failed, Stream: record.Stream, Tokens: detail.TokenBreakdown, PricingParams: params, ServiceTier: record.ResponseServiceTier}
+	event := Event{
+		ID:                record.RequestID,
+		ParentExecutionID: record.ParentExecutionID,
+		TraceID:           record.TraceID,
+		AuthID:            record.AuthID,
+		AuthIndex:         record.AuthIndex,
+		Provider:          record.Provider,
+		PoolID:            record.PoolID,
+		Model:             record.Model,
+		Alias:             record.Alias,
+		UpstreamModel:     record.UpstreamModel,
+		ResponseModel:     record.ResponseModel,
+		RequestedAt:       record.RequestedAt,
+		RecordedAt:        now,
+		Failed:            record.Failed,
+		Stream:            record.Stream,
+		Tokens:            detail.TokenBreakdown,
+		PricingParams:     params,
+		ServiceTier:       record.ResponseServiceTier,
+	}
 	if event.RequestedAt.IsZero() {
 		event.RequestedAt = now
 	}
@@ -173,6 +198,10 @@ func (s *Store) Record(_ context.Context, record usage.Record) error {
 	}
 	if alias := s.cfg.ModelAliases[event.PricingModel]; strings.TrimSpace(alias) != "" {
 		event.PricingModel = strings.TrimSpace(alias)
+	} else if trimmed := strings.TrimPrefix(event.PricingModel, "models/"); trimmed != event.PricingModel {
+		if aliasTrimmed := s.cfg.ModelAliases[trimmed]; strings.TrimSpace(aliasTrimmed) != "" {
+			event.PricingModel = strings.TrimSpace(aliasTrimmed)
+		}
 	}
 	event.Cache1h = ptrValue(detail.CacheCreation1hTokens)
 	event.Cache12h = ptrValue(detail.CacheCreation12hTokens)
@@ -186,27 +215,12 @@ func (s *Store) Record(_ context.Context, record usage.Record) error {
 	}
 	event.AudioInput = ptrValue(detail.AudioInputTokens)
 	event.AudioOutput = ptrValue(detail.AudioOutputTokens)
+	event.ImageInput = ptrValue(detail.ImageInputTokens)
+	event.ImageCacheRead = ptrValue(detail.CachedImageTokens)
 	event.ImageOutput = ptrValue(detail.ImageOutputTokens)
 	event.ImageCount = ptrValue(detail.ImageCount)
-	event.Valuation = Valuation{Status: "pending", PriceVersion: s.current.Version}
-	identity := record.AccountKey
-	if identity == "" {
-		identity = record.AuthIndex
-	}
-	if identity == "" {
-		identity = record.AuthID
-	}
-	if identity == "" {
-		identity = "unattributed"
-	}
-	if binding := s.cfg.AccountBindings[record.AuthID]; binding != "" {
-		identity = "binding:" + binding
-	}
-	if binding := s.cfg.AccountBindings[record.AuthIndex]; binding != "" {
-		identity = "binding:" + binding
-	}
-	identityHash := sha256.Sum256([]byte(record.Provider + "\x00" + identity))
-	identityKey := fmt.Sprintf("%x", identityHash)
+	event.Valuation = Valuation{Status: "pending", Currency: s.current.EffectiveCurrency(), PriceVersion: s.current.Version}
+	identityKey := IdentityKey(record.Provider, record.AccountKey, record.AuthID, record.AuthIndex, s.cfg.AccountBindings)
 	errCommit := s.db.Update(func(tx *bbolt.Tx) error {
 		if tx.Bucket([]byte("dedup")).Get([]byte(event.ID)) != nil {
 			return nil
@@ -219,13 +233,34 @@ func (s *Store) Record(_ context.Context, record usage.Record) error {
 				return errDecode
 			}
 		} else {
-			account = Account{ID: uuid.NewString(), Provider: record.Provider, FirstSeen: now, Label: strings.TrimSpace(record.AccountLabel), Totals: Totals{OutputUSD: "0", TotalUSD: "0"}}
+			account = Account{
+				ID:        uuid.NewString(),
+				Provider:  strings.ToLower(strings.TrimSpace(record.Provider)),
+				AddedAt:   now,
+				FirstSeen: now,
+				Currency:  s.current.EffectiveCurrency(),
+				Label:     strings.TrimSpace(record.AccountLabel),
+				Totals:    Totals{OutputUSD: "0", TotalUSD: "0"},
+			}
 			if account.Label == "" {
 				account.Label = record.Provider + " account"
 			}
 			if errPut := identities.Put([]byte(identityKey), []byte(account.ID)); errPut != nil {
 				return errPut
 			}
+		}
+		if account.AddedAt.IsZero() {
+			if !account.FirstSeen.IsZero() {
+				account.AddedAt = account.FirstSeen
+			} else {
+				account.AddedAt = now
+			}
+		}
+		if account.FirstSeen.IsZero() {
+			account.FirstSeen = now
+		}
+		if account.Currency == "" {
+			account.Currency = s.current.EffectiveCurrency()
 		}
 		if record.AccountLabel != "" {
 			account.Label = record.AccountLabel
@@ -253,6 +288,222 @@ func (s *Store) Record(_ context.Context, record usage.Record) error {
 	}
 	s.signal()
 	return nil
+}
+
+// authLookupKey returns a deterministic per-request map key for a credential.
+func authLookupKey(auth *cliproxyauth.Auth) string {
+	if auth == nil {
+		return ""
+	}
+	if id := strings.TrimSpace(auth.ID); id != "" {
+		return "id:" + id
+	}
+	if idx := strings.TrimSpace(auth.Index); idx != "" {
+		return "idx:" + idx
+	}
+	return ""
+}
+
+// AuthLookupKey exposes the lookup key used by LookupAccounts.
+func AuthLookupKey(auth *cliproxyauth.Auth) string {
+	return authLookupKey(auth)
+}
+
+func earliestNonZero(times ...time.Time) time.Time {
+	var best time.Time
+	for _, ts := range times {
+		if ts.IsZero() {
+			continue
+		}
+		u := ts.UTC()
+		if best.IsZero() || u.Before(best) {
+			best = u
+		}
+	}
+	return best
+}
+
+// EnsureAccounts persists an initial account record and durable AddedAt timestamp
+// for any credential not yet recorded in the ledger, without modifying auth files.
+func (s *Store) EnsureAccounts(auths []*cliproxyauth.Auth) error {
+	if len(auths) == 0 {
+		return nil
+	}
+	s.mu.RLock()
+	if s.db == nil || !s.cfg.IsEnabled() {
+		s.mu.RUnlock()
+		return nil
+	}
+	bindings := s.cfg.AccountBindings
+	type candidate struct {
+		auth        *cliproxyauth.Auth
+		identityKey string
+		label       string
+	}
+	candidates := make([]candidate, 0, len(auths))
+	seenKeys := make(map[string]struct{}, len(auths))
+	for _, auth := range auths {
+		if auth == nil {
+			continue
+		}
+		auth.EnsureIndex()
+		accountKey, label := IdentityForAuth(auth)
+		identityKey := IdentityKey(auth.Provider, accountKey, auth.ID, auth.Index, bindings)
+		if _, dup := seenKeys[identityKey]; dup {
+			continue
+		}
+		seenKeys[identityKey] = struct{}{}
+		candidates = append(candidates, candidate{auth: auth, identityKey: identityKey, label: label})
+	}
+	needsWrite := false
+	errCheck := s.db.View(func(tx *bbolt.Tx) error {
+		identities := tx.Bucket([]byte("identities"))
+		accounts := tx.Bucket([]byte("accounts"))
+		for _, c := range candidates {
+			id := identities.Get([]byte(c.identityKey))
+			if id == nil {
+				needsWrite = true
+				return nil
+			}
+			var existing Account
+			if errDecode := decode(accounts.Get(id), &existing); errDecode != nil || existing.AddedAt.IsZero() || existing.Currency == "" {
+				needsWrite = true
+				return nil
+			}
+		}
+		return nil
+	})
+	s.mu.RUnlock()
+	if errCheck != nil {
+		return errCheck
+	}
+	if !needsWrite {
+		return nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil || !s.cfg.IsEnabled() {
+		return nil
+	}
+	now := s.nowFunc().UTC()
+	currency := s.current.EffectiveCurrency()
+	currentBindings := s.cfg.AccountBindings
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		identities := tx.Bucket([]byte("identities"))
+		accounts := tx.Bucket([]byte("accounts"))
+		seenWrite := make(map[string]struct{}, len(auths))
+		for _, auth := range auths {
+			if auth == nil {
+				continue
+			}
+			auth.EnsureIndex()
+			accountKey, label := IdentityForAuth(auth)
+			identityKey := IdentityKey(auth.Provider, accountKey, auth.ID, auth.Index, currentBindings)
+			if _, dup := seenWrite[identityKey]; dup {
+				continue
+			}
+			seenWrite[identityKey] = struct{}{}
+			id := identities.Get([]byte(identityKey))
+			if id == nil {
+				addedAt := earliestNonZero(auth.CreatedAt, now)
+				resolvedLabel := strings.TrimSpace(label)
+				if resolvedLabel == "" {
+					resolvedLabel = strings.TrimSpace(auth.FileName)
+				}
+				if resolvedLabel == "" {
+					resolvedLabel = strings.TrimSpace(auth.ID)
+				}
+				if resolvedLabel == "" {
+					resolvedLabel = strings.ToLower(strings.TrimSpace(auth.Provider)) + " account"
+				}
+				account := Account{
+					ID:        uuid.NewString(),
+					Provider:  strings.ToLower(strings.TrimSpace(auth.Provider)),
+					Label:     resolvedLabel,
+					AuthIndex: auth.Index,
+					Currency:  currency,
+					AddedAt:   addedAt,
+					Totals:    Totals{OutputUSD: "0", TotalUSD: "0"},
+				}
+				if errPut := identities.Put([]byte(identityKey), []byte(account.ID)); errPut != nil {
+					return errPut
+				}
+				if errPut := put(accounts, account.ID, account); errPut != nil {
+					return errPut
+				}
+				continue
+			}
+			var existing Account
+			if errDecode := decode(accounts.Get(id), &existing); errDecode != nil {
+				return errDecode
+			}
+			changed := false
+			if existing.AddedAt.IsZero() {
+				existing.AddedAt = earliestNonZero(auth.CreatedAt, existing.FirstSeen, now)
+				changed = true
+			}
+			if existing.Currency == "" {
+				existing.Currency = currency
+				changed = true
+			}
+			if existing.AuthIndex == "" && auth.Index != "" {
+				existing.AuthIndex = auth.Index
+				changed = true
+			}
+			if changed {
+				if errPut := put(accounts, existing.ID, existing); errPut != nil {
+					return errPut
+				}
+			}
+		}
+		return nil
+	})
+}
+
+// LookupAccounts resolves persisted account spending totals for a batch of credentials
+// in a single read-only bbolt transaction.
+func (s *Store) LookupAccounts(auths []*cliproxyauth.Auth) (map[string]Account, string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	currency := s.current.EffectiveCurrency()
+	if s.db == nil || len(auths) == 0 {
+		return map[string]Account{}, currency, nil
+	}
+	results := make(map[string]Account, len(auths))
+	errView := s.db.View(func(tx *bbolt.Tx) error {
+		identities := tx.Bucket([]byte("identities"))
+		accounts := tx.Bucket([]byte("accounts"))
+		for _, auth := range auths {
+			if auth == nil {
+				continue
+			}
+			key := authLookupKey(auth)
+			if key == "" {
+				continue
+			}
+			auth.EnsureIndex()
+			accountKey, _ := IdentityForAuth(auth)
+			identityKey := IdentityKey(auth.Provider, accountKey, auth.ID, auth.Index, s.cfg.AccountBindings)
+			id := identities.Get([]byte(identityKey))
+			if id == nil {
+				continue
+			}
+			var account Account
+			if errDecode := decode(accounts.Get(id), &account); errDecode != nil {
+				return errDecode
+			}
+			if account.Currency == "" {
+				account.Currency = currency
+			}
+			results[key] = account
+		}
+		return nil
+	})
+	if errView != nil {
+		return nil, currency, errView
+	}
+	return results, currency, nil
 }
 
 func ptrValue(v *int64) int64 {
@@ -318,12 +569,16 @@ func (s *Store) ProcessPending() error {
 					}
 					s.compiled[snapshot.Version] = rules
 				}
-				event.Valuation = priceEvent(event, snapshot, rules)
+				event.Valuation = priceEvent(event, snapshot, rules, s.cfg.ChannelGroups)
+				if event.Valuation.Model != "" {
+					event.PricingModel = event.Valuation.Model
+				}
 				var account Account
 				accounts := tx.Bucket([]byte("accounts"))
 				if errDecode := decode(accounts.Get([]byte(event.AccountID)), &account); errDecode != nil {
 					return errDecode
 				}
+				account.Currency = snapshot.EffectiveCurrency()
 				if errTotal := account.Totals.addEvent(event); errTotal != nil {
 					return errTotal
 				}
@@ -423,7 +678,18 @@ func (s *Store) Prune() error {
 func (s *Store) Status() Status {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	status := Status{Enabled: s.cfg.Enabled, Available: s.db != nil, StartedAt: s.started, LastError: s.lastError, PriceError: s.priceError, PriceVersion: s.current.Version, PriceFetchedAt: s.current.FetchedAt, PriceSource: s.current.Source, Coverage: "API base-price estimates; observed usage only"}
+	status := Status{
+		Enabled:        s.cfg.IsEnabled(),
+		Available:      s.db != nil,
+		Currency:       s.current.EffectiveCurrency(),
+		StartedAt:      s.started,
+		LastError:      s.lastError,
+		PriceError:     s.priceError,
+		PriceVersion:   s.current.Version,
+		PriceFetchedAt: s.current.FetchedAt,
+		PriceSource:    s.current.Source,
+		Coverage:       "Observed usage valued against configured catalog; unlisted models are unpriced",
+	}
 	if s.db != nil {
 		if errView := s.db.View(func(tx *bbolt.Tx) error { status.Pending = tx.Bucket([]byte("pending")).Stats().KeyN; return nil }); errView != nil {
 			status.LastError = "usage ledger read failed"
@@ -437,7 +703,8 @@ func (s *Store) Close() error {
 	s.closeOnce.Do(func() {
 		// Stop accepting events before draining and closing the database.
 		s.mu.Lock()
-		s.cfg.Enabled = false
+		disabled := false
+		s.cfg.Enabled = &disabled
 		s.mu.Unlock()
 		close(s.stop)
 		<-s.done

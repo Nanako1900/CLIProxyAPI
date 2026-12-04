@@ -14,29 +14,43 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	log "github.com/sirupsen/logrus"
 )
 
+const (
+	defaultPriceRefreshInterval = time.Hour
+	defaultInitialRefreshDelay  = 5 * time.Second
+)
+
 // Runtime owns one server's ledger. It never installs a process-global recorder.
 type Runtime struct {
-	mu        sync.RWMutex
-	store     *Store
-	cfg       config.UsageAccountingConfig
-	path      string
-	lastError string
-	closed    bool
-	ctx       context.Context
-	cancel    context.CancelFunc
-	wake      chan struct{}
-	done      chan struct{}
-	refreshMu sync.Mutex
-	client    *http.Client
+	mu                  sync.RWMutex
+	store               *Store
+	cfg                 config.UsageAccountingConfig
+	path                string
+	lastError           string
+	closed              bool
+	ctx                 context.Context
+	cancel              context.CancelFunc
+	wake                chan struct{}
+	done                chan struct{}
+	refreshMu           sync.Mutex
+	client              *http.Client
+	initialRefreshDelay time.Duration
 }
 
 func NewRuntime(cfg *config.Config) *Runtime {
 	ctx, cancel := context.WithCancel(context.Background())
-	r := &Runtime{ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), done: make(chan struct{}), client: &http.Client{}}
+	r := &Runtime{
+		ctx:                 ctx,
+		cancel:              cancel,
+		wake:                make(chan struct{}, 1),
+		done:                make(chan struct{}),
+		client:              &http.Client{},
+		initialRefreshDelay: defaultInitialRefreshDelay,
+	}
 	r.Configure(cfg)
 	go r.run(ctx)
 	return r
@@ -47,6 +61,7 @@ func (r *Runtime) Configure(cfg *config.Config) {
 		return
 	}
 	c := cfg.UsageAccounting
+	enabled := c.IsEnabled()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
@@ -54,8 +69,9 @@ func (r *Runtime) Configure(cfg *config.Config) {
 	}
 	diagnostic := ""
 	if cfg.Home.Enabled || home.Current() != nil {
-		c.Enabled = false
-		if cfg.UsageAccounting.Enabled {
+		disabled := false
+		c.Enabled = &disabled
+		if enabled {
 			diagnostic = "Home mode requires accounting in the Home control plane"
 		}
 		r.cfg = c
@@ -67,6 +83,11 @@ func (r *Runtime) Configure(cfg *config.Config) {
 	}
 	path := strings.TrimSpace(c.Path)
 	if path == "" {
+		if strings.TrimSpace(cfg.AuthDir) == "" {
+			r.cfg = c
+			r.lastError = "usage ledger path requires auth-dir or explicit path"
+			return
+		}
 		path = filepath.Join(cfg.AuthDir, "usage.db")
 	}
 	resolved, errResolve := filepath.Abs(path)
@@ -83,7 +104,7 @@ func (r *Runtime) Configure(cfg *config.Config) {
 		r.store.Configure(c)
 	} else {
 		r.cfg = c
-		if !c.Enabled {
+		if !enabled {
 			if _, errStat := os.Stat(resolved); errStat != nil {
 				r.lastError = diagnostic
 				return
@@ -110,7 +131,7 @@ func (r *Runtime) Store() *Store { r.mu.RLock(); defer r.mu.RUnlock(); return r.
 func (r *Runtime) Record(ctx context.Context, record usage.Record) error {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	if !r.cfg.Enabled || r.closed || home.Current() != nil {
+	if !r.cfg.IsEnabled() || r.closed || home.Current() != nil {
 		return nil
 	}
 	if r.store == nil {
@@ -119,10 +140,35 @@ func (r *Runtime) Record(ctx context.Context, record usage.Record) error {
 	return r.store.Record(ctx, record)
 }
 
+// EnsureAccounts initializes durable AddedAt records for the provided credentials.
+func (r *Runtime) EnsureAccounts(auths []*cliproxyauth.Auth) error {
+	r.mu.RLock()
+	store := r.store
+	enabled := r.cfg.IsEnabled()
+	closed := r.closed
+	r.mu.RUnlock()
+	if store == nil || !enabled || closed || home.Current() != nil {
+		return nil
+	}
+	return store.EnsureAccounts(auths)
+}
+
+// LookupAccounts resolves persisted spending snapshots for the provided credentials.
+func (r *Runtime) LookupAccounts(auths []*cliproxyauth.Auth) (map[string]Account, string, error) {
+	r.mu.RLock()
+	store := r.store
+	closed := r.closed
+	r.mu.RUnlock()
+	if store == nil || closed {
+		return map[string]Account{}, "CNY", nil
+	}
+	return store.LookupAccounts(auths)
+}
+
 func (r *Runtime) Status() Status {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	status := Status{Enabled: r.cfg.Enabled, Coverage: "API base-price estimates; observed usage only"}
+	status := Status{Enabled: r.cfg.IsEnabled(), Currency: "CNY", Coverage: "Observed usage valued against configured catalog; unlisted models are unpriced"}
 	if r.store != nil {
 		status = r.store.Status()
 	}
@@ -130,6 +176,29 @@ func (r *Runtime) Status() Status {
 		status.LastError = r.lastError
 	}
 	return status
+}
+
+// InstallPrices validates and installs a caller-provided pricing payload into the ledger.
+func (r *Runtime) InstallPrices(payload []byte, source string) error {
+	r.refreshMu.Lock()
+	defer r.refreshMu.Unlock()
+	r.mu.RLock()
+	store := r.store
+	closed := r.closed
+	r.mu.RUnlock()
+	if store == nil || closed {
+		return fmt.Errorf("usage ledger unavailable")
+	}
+	if len(payload) == 0 {
+		return fmt.Errorf("pricing payload is empty")
+	}
+	if len(payload) > 4<<20 {
+		return fmt.Errorf("pricing payload exceeds 4 MiB")
+	}
+	if strings.TrimSpace(source) == "" {
+		source = "api:push"
+	}
+	return store.InstallPrices(payload, source)
 }
 
 func (r *Runtime) RefreshPrices(ctx context.Context) error {
@@ -188,14 +257,37 @@ func (r *Runtime) RefreshPrices(ctx context.Context) error {
 
 func (r *Runtime) run(ctx context.Context) {
 	defer close(r.done)
+	initialAttempted := false
 	for {
 		r.mu.RLock()
 		raw := r.cfg.Pricing.RefreshInterval
-		enabled := r.cfg.Enabled
+		enabled := r.cfg.IsEnabled()
+		store := r.store
 		r.mu.RUnlock()
-		interval := 24 * time.Hour
+		interval := defaultPriceRefreshInterval
 		if parsed, errParse := time.ParseDuration(raw); errParse == nil && parsed >= time.Minute {
 			interval = parsed
+		}
+		if enabled && store != nil && !initialAttempted {
+			initialAttempted = true
+			status := store.Status()
+			if strings.HasPrefix(status.PriceSource, "builtin:") || time.Since(status.PriceFetchedAt) >= interval {
+				r.mu.RLock()
+				delay := r.initialRefreshDelay
+				r.mu.RUnlock()
+				if delay > 0 {
+					initTimer := time.NewTimer(delay)
+					select {
+					case <-ctx.Done():
+						initTimer.Stop()
+						return
+					case <-initTimer.C:
+					}
+				}
+				if errRefresh := r.RefreshPrices(ctx); errRefresh != nil && ctx.Err() == nil {
+					log.WithError(errRefresh).Debug("initial usage price refresh failed; retaining snapshot")
+				}
+			}
 		}
 		timer := time.NewTimer(interval)
 		select {

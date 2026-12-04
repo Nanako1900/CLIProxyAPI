@@ -261,6 +261,11 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 	// Initialize management handler
 	s.mgmt = managementHandlers.NewHandler(cfg, configFilePath, authManager)
 	s.usageAccounting = accounting.NewRuntime(cfg)
+	if authManager != nil {
+		if errEnsure := s.usageAccounting.EnsureAccounts(authManager.List()); errEnsure != nil {
+			log.WithError(errEnsure).Debug("usage accounting initial account registration failed")
+		}
+	}
 	s.mgmt.SetUsageAccounting(s.usageAccounting)
 	engine.Use(func(c *gin.Context) {
 		c.Request = c.Request.WithContext(usage.WithRecorder(c.Request.Context(), s.usageAccounting))

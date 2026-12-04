@@ -142,7 +142,7 @@ func (p *expressionParser) parse(minPrec, depth int) (*expression, error) {
 		} else if t != "true" && t != "false" {
 			if _, ok := decimalLiteral(t); !ok {
 				switch t {
-				case "p", "c", "cr", "cc", "cc1h", "cc12h", "ai", "ao", "len", "image_count":
+				case "p", "c", "cr", "cc", "cc1h", "cc12h", "ai", "ao", "img", "img_cr", "len", "image_count":
 				default:
 					return nil, fmt.Errorf("unsupported billing variable %q", t)
 				}

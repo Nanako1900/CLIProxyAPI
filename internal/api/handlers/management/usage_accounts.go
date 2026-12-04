@@ -3,13 +3,16 @@ package management
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/accounting"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 func (h *Handler) SetUsageAccounting(runtime *accounting.Runtime) {
@@ -37,7 +40,7 @@ func usageJSON(c *gin.Context, fields gin.H) {
 }
 
 func usageStatusJSON(c *gin.Context, status accounting.Status) {
-	usageJSON(c, gin.H{"enabled": status.Enabled, "available": status.Available, "started_at": status.StartedAt, "pending_events": status.Pending, "last_error": status.LastError, "price_error": status.PriceError, "price_version": status.PriceVersion, "price_fetched_at": status.PriceFetchedAt, "price_source": status.PriceSource, "coverage": status.Coverage})
+	usageJSON(c, gin.H{"enabled": status.Enabled, "available": status.Available, "currency": status.Currency, "started_at": status.StartedAt, "pending_events": status.Pending, "last_error": status.LastError, "price_error": status.PriceError, "price_version": status.PriceVersion, "price_fetched_at": status.PriceFetchedAt, "price_source": status.PriceSource, "coverage": status.Coverage})
 }
 
 func usageAccountQuery(c *gin.Context) (accounting.Query, error) {
@@ -107,7 +110,11 @@ func (h *Handler) GetUsageAccounts(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "cannot read usage accounts"})
 		return
 	}
-	usageJSON(c, gin.H{"items": items, "total": total, "offset": q.Offset, "limit": q.Limit, "currency": "USD", "valuation": "API base-price estimate"})
+	currency := store.Status().Currency
+	if currency == "" {
+		currency = "CNY"
+	}
+	usageJSON(c, gin.H{"items": items, "total": total, "offset": q.Offset, "limit": q.Limit, "currency": currency, "valuation": "Configured catalog pricing"})
 }
 
 func (h *Handler) GetUsageAccount(c *gin.Context) {
@@ -165,4 +172,92 @@ func (h *Handler) RefreshUsagePrices(c *gin.Context) {
 		return
 	}
 	usageStatusJSON(c, runtime.Status())
+}
+
+func (h *Handler) PutUsagePrices(c *gin.Context) {
+	runtime := h.usageRuntime()
+	if runtime == nil || runtime.Store() == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "usage accounting unavailable"})
+		return
+	}
+	payload, errRead := io.ReadAll(io.LimitReader(c.Request.Body, (4<<20)+1))
+	if errRead != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "failed to read pricing payload"})
+		return
+	}
+	if len(payload) > 4<<20 {
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "pricing payload exceeds 4 MiB"})
+		return
+	}
+	if errInstall := runtime.InstallPrices(payload, "api:push"); errInstall != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errInstall.Error()})
+		return
+	}
+	usageStatusJSON(c, runtime.Status())
+}
+
+func (h *Handler) lookupAuthUsageAccounting(auths []*coreauth.Auth) (map[string]accounting.Account, string) {
+	runtime := h.usageRuntime()
+	if runtime == nil || runtime.Store() == nil || len(auths) == 0 {
+		return nil, ""
+	}
+	_ = runtime.EnsureAccounts(auths)
+	accounts, currency, errLookup := runtime.LookupAccounts(auths)
+	if errLookup != nil {
+		return nil, currency
+	}
+	return accounts, currency
+}
+
+func buildUsageAccountingPayload(auth *coreauth.Auth, accounts map[string]accounting.Account, defaultCurrency string) gin.H {
+	if auth == nil || len(accounts) == 0 {
+		return nil
+	}
+	account, ok := accounts[accounting.AuthLookupKey(auth)]
+	if !ok {
+		return nil
+	}
+	currency := strings.TrimSpace(account.Currency)
+	if currency == "" {
+		currency = strings.TrimSpace(defaultCurrency)
+	}
+	if currency == "" {
+		currency = "CNY"
+	}
+	totalCost := strings.TrimSpace(account.Totals.TotalUSD)
+	if totalCost == "" {
+		totalCost = "0"
+	}
+	outputCost := strings.TrimSpace(account.Totals.OutputUSD)
+	if outputCost == "" {
+		outputCost = "0"
+	}
+	payload := gin.H{
+		"account_uid":          account.ID,
+		"currency":             currency,
+		"total_cost":           totalCost,
+		"output_cost":          outputCost,
+		"executions":           account.Totals.Executions,
+		"success":              account.Totals.Success,
+		"failed":               account.Totals.Failed,
+		"input_tokens":         account.Totals.InputTokens,
+		"output_tokens":        account.Totals.OutputTokens,
+		"reasoning_tokens":     account.Totals.ReasoningTokens,
+		"cache_read_tokens":    account.Totals.CacheReadTokens,
+		"cache_write_tokens":   account.Totals.CacheWriteTokens,
+		"priced_events":        account.Totals.Priced,
+		"partial_events":       account.Totals.Partial,
+		"unpriced_events":      account.Totals.Unpriced,
+		"missing_usage_events": account.Totals.MissingUsage,
+	}
+	if !account.AddedAt.IsZero() {
+		payload["added_at"] = account.AddedAt.UTC().Format(time.RFC3339)
+	}
+	if !account.FirstSeen.IsZero() {
+		payload["first_seen"] = account.FirstSeen.UTC().Format(time.RFC3339)
+	}
+	if !account.LastSeen.IsZero() {
+		payload["last_seen"] = account.LastSeen.UTC().Format(time.RFC3339)
+	}
+	return payload
 }

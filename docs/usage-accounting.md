@@ -1,23 +1,29 @@
-# Account token values
+# Account spending ledger
 
-Standalone CPA can persist each observed upstream execution, attribute it to an
-upstream account, and estimate its output-token value in USD. The separate
-`total_usd` field includes both input and output. These are API base-price
-estimates, not subscription spending, remaining quota, or an upstream invoice.
+Standalone CPA persists each observed upstream execution by default, attributes
+it to an upstream account, tracks when the account was added (`added_at`), and
+values usage against the configured pricing catalog (default: MeowAPI
+`https://www.meowapi.dev/api/pricing`, denominated in `CNY` with per-channel
+`group_ratio` multipliers). Models not present in the configured catalog remain
+unpriced (`0`).
 
-## Enable collection
+## Configuration
 
 ```yaml
 observability:
   usage:
     accounting:
-      enabled: true
+      enabled: true # default when omitted
       # Default: <auth-dir>/usage.db
       path: /persistent-data/usage.db
       detail-retention-days: 30
+      # Optional provider or pool_id -> MeowAPI channel group overrides
+      # channel-groups:
+      #   claude: "Claude Max"
+      #   kiro: "Kiro 企业"
       pricing:
-        source-url: https://basellm.github.io/llm-metadata/api/newapi/ratio_config-v1-base.json
-        refresh-interval: 24h
+        source-url: https://www.meowapi.dev/api/pricing
+        refresh-interval: 1h
 ```
 
 This switch is independent of `usage-statistics-enabled`, request logging, and
@@ -152,7 +158,13 @@ to `/v8/management/observability/usage`:
 | `GET /accounts` | Paginated accounts and totals. |
 | `GET /accounts/:id` | Account totals, daily/model breakdowns. |
 | `GET /accounts/:id/requests` | Paginated retained events, newest first. |
-| `POST /pricing/refresh` | Refresh the catalog and return status. |
+| `POST /pricing/refresh` | Refresh the catalog from `source-url` and return status. |
+| `PUT /pricing` | Push a MeowAPI `/api/pricing` or `billing_expr` JSON catalog directly and return status. |
+
+Each credential returned by `GET /v8/management/credentials` also includes a
+`usage_accounting` summary (`account_uid`, `currency`, `added_at`, `total_cost`,
+`output_cost`, `executions`, and token totals) rendered directly on every account
+card in the Web Management Panel.
 
 Account queries accept `from` and `to` as inclusive UTC `YYYY-MM-DD` dates, an
 exact pricing `model`, and a `provider` filter on the account list. Account sorting
