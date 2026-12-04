@@ -33,11 +33,18 @@ func TestAccountUsageEndToEndAndAccessControl(t *testing.T) {
 		FileName:   "claude-main.json",
 		Provider:   "claude",
 		Label:      "claude-main.json",
+		PoolID:     "pool-max",
+		ProxyURL:   "socks5://secretuser:secretpass@198.51.100.42:1080",
 		Status:     coreauth.StatusActive,
 		CreatedAt:  addedAt,
 		UpdatedAt:  addedAt,
 		Attributes: map[string]string{"path": authPath},
-		Metadata:   map[string]any{"account_id": "acct-stable-e2e", "email": "dev@example.com"},
+		Metadata: map[string]any{
+			"account_id":      "acct-stable-e2e",
+			"email":           "dev@example.com",
+			"plan_type":       "claude_max",
+			"rate_limit_tier": "default_claude_max_20x",
+		},
 	}
 	if _, errReg := manager.Register(context.Background(), authRecord); errReg != nil {
 		t.Fatal(errReg)
@@ -98,13 +105,22 @@ func TestAccountUsageEndToEndAndAccessControl(t *testing.T) {
 		return response
 	}
 
-	// Before any request, credentials list already includes usage_accounting with 0 spend and durable added_at.
+	// Before any request, credentials list already includes usage_accounting with 0 spend,
+	// durable added_at, and sanitized v8 finance metadata (pool_id, plan_type, proxy_host).
 	credBefore := request(http.MethodGet, "/v8/management/credentials", nil, true, 200)
 	credBeforeDoc := ojson.NewDoc(credBefore.Body.Bytes())
 	if credBeforeDoc.Get("files.0.usage_accounting.currency").String() != "CNY" ||
 		credBeforeDoc.Get("files.0.usage_accounting.added_at").String() != addedAt.Format(time.RFC3339) ||
 		credBeforeDoc.Get("files.0.usage_accounting.executions").Int() != 0 {
 		t.Fatalf("unexpected initial credential usage_accounting: %s", credBefore.Body.String())
+	}
+	if credBeforeDoc.Get("files.0.pool_id").String() != "pool-max" ||
+		credBeforeDoc.Get("files.0.plan_type").String() != "max_20x" ||
+		credBeforeDoc.Get("files.0.proxy_host").String() != "198.51.100.42:1080" {
+		t.Fatalf("unexpected v8 credential finance metadata: %s", credBefore.Body.String())
+	}
+	if bytes.Contains(credBefore.Body.Bytes(), []byte("secretuser")) || bytes.Contains(credBefore.Body.Bytes(), []byte("secretpass")) {
+		t.Fatalf("proxy credentials leaked in v8 credentials response: %s", credBefore.Body.String())
 	}
 
 	request(http.MethodPost, "/accounting-test", nil, false, 200)
@@ -135,6 +151,27 @@ func TestAccountUsageEndToEndAndAccessControl(t *testing.T) {
 	request(http.MethodGet, prefix+"/accounts?limit=201", nil, true, 400)
 	request(http.MethodGet, prefix+"/accounts?from=bad", nil, true, 400)
 	request(http.MethodGet, prefix+"/accounts?from=2026-11-09&to=2026-11-01", nil, true, 400)
+
+	// Test batched daily/hourly rollup endpoint with timezone support.
+	dailyResp := request(http.MethodGet, prefix+"/daily?tz=Asia/Shanghai&granularity=day", nil, true, 200)
+	dailyDoc := ojson.NewDoc(dailyResp.Body.Bytes())
+	if dailyDoc.Get("total").Int() != 1 ||
+		dailyDoc.Get("tz").String() != "Asia/Shanghai" ||
+		dailyDoc.Get("granularity").String() != "day" ||
+		dailyDoc.Get("tz_mode").String() != "events_tz" ||
+		dailyDoc.Get("items.0.account_uid").String() != id ||
+		dailyDoc.Get("items.0.totals.executions").Int() != 1 {
+		t.Fatalf("unexpected daily rollup response: %s", dailyResp.Body.String())
+	}
+	hourlyResp := request(http.MethodGet, prefix+"/daily?tz=Asia/Shanghai&granularity=hour", nil, true, 200)
+	hourlyDoc := ojson.NewDoc(hourlyResp.Body.Bytes())
+	if hourlyDoc.Get("total").Int() != 1 || !hourlyDoc.Get("items.0.hour").Exists() {
+		t.Fatalf("unexpected hourly rollup response: %s", hourlyResp.Body.String())
+	}
+	request(http.MethodGet, prefix+"/daily?tz=Invalid/Zone", nil, true, 400)
+	request(http.MethodGet, prefix+"/daily?granularity=minute", nil, true, 400)
+	request(http.MethodGet, prefix+"/daily?limit=1001", nil, true, 400)
+
 	statusResp := request(http.MethodGet, prefix+"/status", nil, true, 200)
 	if ojson.NewDoc(statusResp.Body.Bytes()).Get("currency").String() != "CNY" {
 		t.Fatalf("expected CNY currency in status: %s", statusResp.Body.String())

@@ -23,6 +23,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -831,6 +832,15 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 		if oauthProvider := authOAuthProvider(auth); oauthProvider != "" {
 			entry["oauth_provider"] = oauthProvider
 		}
+		if poolID := strings.TrimSpace(auth.AccountPoolID()); poolID != "" {
+			entry["pool_id"] = poolID
+		}
+		if planType := authNormalizedPlanType(auth); planType != "" {
+			entry["plan_type"] = planType
+		}
+		if proxyHost := sanitizedAuthProxyHost(auth); proxyHost != "" {
+			entry["proxy_host"] = proxyHost
+		}
 		nowUTC := time.Now().UTC()
 		if exp, okExp := auth.AccessTokenExpirationTime(); okExp && !exp.IsZero() && exp.Unix() > 0 {
 			entry["access_token_expires_at"] = exp.UTC().Format(time.RFC3339)
@@ -1055,6 +1065,84 @@ func authOAuthProvider(auth *coreauth.Auth) string {
 		}
 	}
 	return ""
+}
+
+// authNormalizedPlanType resolves a normalized subscription tier for finance
+// cost-template matching (e.g. max_20x, max_5x, max, pro, team, plus, ultra, free).
+func authNormalizedPlanType(auth *coreauth.Auth) string {
+	if auth == nil {
+		return ""
+	}
+	// Check Codex ID token claims first when present.
+	if claims := extractCodexIDTokenClaims(auth); claims != nil {
+		if raw, ok := claims["plan_type"].(string); ok {
+			if norm := normalizePlanTypeString(raw); norm != "" {
+				return norm
+			}
+		}
+	}
+	// Check Claude rate_limit_tier for max_20x / max_5x specificity before generic plan_type.
+	if auth.Metadata != nil {
+		if tier, ok := auth.Metadata["rate_limit_tier"].(string); ok {
+			lower := strings.ToLower(strings.TrimSpace(tier))
+			switch {
+			case strings.Contains(lower, "max_20x"):
+				return "max_20x"
+			case strings.Contains(lower, "max_5x"):
+				return "max_5x"
+			}
+		}
+	}
+	for _, key := range []string{"plan_type", "subscription_type", "subscriptionType", "tier"} {
+		if auth.Metadata != nil {
+			if raw, ok := auth.Metadata[key].(string); ok {
+				if norm := normalizePlanTypeString(raw); norm != "" {
+					return norm
+				}
+			}
+		}
+		if auth.Attributes != nil {
+			if norm := normalizePlanTypeString(auth.Attributes[key]); norm != "" {
+				return norm
+			}
+		}
+	}
+	return ""
+}
+
+func normalizePlanTypeString(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	s = strings.TrimPrefix(s, "claude_")
+	s = strings.TrimPrefix(s, "chatgpt_")
+	s = strings.TrimPrefix(s, "default_")
+	return strings.TrimSpace(s)
+}
+
+// sanitizedAuthProxyHost returns only host[:port] for a configured proxy URL,
+// stripping scheme, path, and any embedded credentials.
+func sanitizedAuthProxyHost(auth *coreauth.Auth) string {
+	if auth == nil {
+		return ""
+	}
+	raw := oauthAccountProxyURL(auth)
+	if raw == "" {
+		raw = strings.TrimSpace(authAttribute(auth, "proxy_url"))
+	}
+	if raw == "" {
+		return ""
+	}
+	setting, errParse := proxyutil.Parse(raw)
+	if errParse != nil || setting.Mode != proxyutil.ModeProxy || setting.URL == nil {
+		return ""
+	}
+	host := strings.TrimSpace(setting.URL.Host)
+	if idx := strings.LastIndex(host, "@"); idx >= 0 {
+		host = strings.TrimSpace(host[idx+1:])
+	}
+	return host
 }
 
 func extractCodexIDTokenClaims(auth *coreauth.Auth) gin.H {

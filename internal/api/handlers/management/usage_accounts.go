@@ -117,6 +117,87 @@ func (h *Handler) GetUsageAccounts(c *gin.Context) {
 	usageJSON(c, gin.H{"items": items, "total": total, "offset": q.Offset, "limit": q.Limit, "currency": currency, "valuation": "Configured catalog pricing"})
 }
 
+func usageRollupQuery(c *gin.Context) (accounting.Query, error) {
+	q := accounting.Query{
+		From:        strings.TrimSpace(c.Query("from")),
+		To:          strings.TrimSpace(c.Query("to")),
+		Model:       strings.TrimSpace(c.Query("model")),
+		Provider:    strings.TrimSpace(c.Query("provider")),
+		TZ:          strings.TrimSpace(c.Query("tz")),
+		Granularity: strings.ToLower(strings.TrimSpace(c.DefaultQuery("granularity", "day"))),
+		Limit:       200,
+	}
+	for _, raw := range []string{q.From, q.To} {
+		if raw != "" {
+			if _, errParse := time.Parse("2006-01-02", raw); errParse != nil {
+				return q, fmt.Errorf("from and to must use YYYY-MM-DD")
+			}
+		}
+	}
+	if q.From != "" && q.To != "" && q.From > q.To {
+		return q, fmt.Errorf("from must not be later than to")
+	}
+	if q.Granularity != "day" && q.Granularity != "hour" {
+		return q, fmt.Errorf("granularity must be day or hour")
+	}
+	if q.TZ != "" && !strings.EqualFold(q.TZ, "UTC") {
+		if _, errLoc := time.LoadLocation(q.TZ); errLoc != nil {
+			return q, fmt.Errorf("invalid tz")
+		}
+	}
+	for _, param := range []struct {
+		name   string
+		target *int
+		max    int
+	}{{"offset", &q.Offset, 1000000}, {"limit", &q.Limit, 1000}} {
+		if raw := c.Query(param.name); raw != "" {
+			n, errParse := strconv.Atoi(raw)
+			if errParse != nil || n < 0 || n > param.max || (param.name == "limit" && n == 0) {
+				return q, fmt.Errorf("invalid %s", param.name)
+			}
+			*param.target = n
+		}
+	}
+	return q, nil
+}
+
+// GetUsageDaily returns batched daily or hourly usage rollups across accounts,
+// supporting IANA timezone bucketing (e.g., tz=Asia/Shanghai) to align with finance reporting.
+func (h *Handler) GetUsageDaily(c *gin.Context) {
+	q, errQuery := usageRollupQuery(c)
+	if errQuery != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errQuery.Error()})
+		return
+	}
+	store := h.accountingStore(c)
+	if store == nil {
+		return
+	}
+	items, total, tzMode, errList := store.Rollups(q)
+	if errList != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "cannot read usage rollups"})
+		return
+	}
+	currency := store.Status().Currency
+	if currency == "" {
+		currency = "CNY"
+	}
+	tz := q.TZ
+	if tz == "" {
+		tz = "UTC"
+	}
+	usageJSON(c, gin.H{
+		"items":       items,
+		"total":       total,
+		"offset":      q.Offset,
+		"limit":       q.Limit,
+		"currency":    currency,
+		"tz":          tz,
+		"granularity": q.Granularity,
+		"tz_mode":     tzMode,
+	})
+}
+
 func (h *Handler) GetUsageAccount(c *gin.Context) {
 	q, errQuery := usageAccountQuery(c)
 	if errQuery != nil {
