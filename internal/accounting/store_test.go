@@ -333,3 +333,73 @@ func TestLedgerEnsureAccountsPersistsAddedAtAndLookup(t *testing.T) {
 	assertUSD(t, acc.Totals.TotalUSD, "24")
 	assertUSD(t, acc.Totals.OutputUSD, "20")
 }
+
+func TestLedgerRollupsTimezoneAndGranularity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.db")
+	s := openTestStore(t, path)
+	// Fix store clock so retention cutoff is deterministic.
+	s.nowFunc = func() time.Time { return time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC) }
+
+	// Event 1: 2026-12-01 15:30 UTC -> 2026-12-01 23:30 Asia/Shanghai
+	// Event 2: 2026-12-01 16:30 UTC -> 2026-12-02 00:30 Asia/Shanghai (crosses UTC+8 midnight!)
+	r1 := sampleRecord("exec-tz-1", "acct-claude")
+	r1.Provider = "claude"
+	r1.PoolID = "pool-claude-max"
+	r1.Model = "claude-opus-5-5"
+	r1.UpstreamModel = "claude-opus-5-5"
+	r1.RequestedAt = time.Date(2026, 12, 1, 15, 30, 0, 0, time.UTC)
+
+	r2 := sampleRecord("exec-tz-2", "acct-claude")
+	r2.Provider = "claude"
+	r2.PoolID = "pool-claude-max"
+	r2.Model = "claude-opus-5-5"
+	r2.UpstreamModel = "claude-opus-5-5"
+	r2.RequestedAt = time.Date(2026, 12, 1, 16, 30, 0, 0, time.UTC)
+
+	for _, rec := range []usage.Record{r1, r2} {
+		if errRec := s.Record(context.Background(), rec); errRec != nil {
+			t.Fatal(errRec)
+		}
+	}
+	if errProc := s.ProcessPending(); errProc != nil {
+		t.Fatal(errProc)
+	}
+
+	// UTC daily collapses both events into 2026-12-01.
+	utcRows, utcTotal, utcMode, errUTC := s.Rollups(Query{From: "2026-12-01", To: "2026-12-02"})
+	if errUTC != nil || utcTotal != 1 || len(utcRows) != 1 || utcMode != "utc_daily" {
+		t.Fatalf("unexpected UTC rollup: rows=%+v total=%d mode=%q err=%v", utcRows, utcTotal, utcMode, errUTC)
+	}
+	if utcRows[0].Day != "2026-12-01" || utcRows[0].Totals.Executions != 2 {
+		t.Fatalf("unexpected UTC row: %+v", utcRows[0])
+	}
+
+	// Asia/Shanghai daily splits them cleanly across 2026-12-01 and 2026-12-02.
+	shRows, shTotal, shMode, errSH := s.Rollups(Query{From: "2026-12-01", To: "2026-12-02", TZ: "Asia/Shanghai"})
+	if errSH != nil || shTotal != 2 || len(shRows) != 2 || shMode != "events_tz" {
+		t.Fatalf("unexpected Shanghai rollup: rows=%+v total=%d mode=%q err=%v", shRows, shTotal, shMode, errSH)
+	}
+	if shRows[0].Day != "2026-12-01" || shRows[0].Totals.Executions != 1 || shRows[0].PoolID != "pool-claude-max" {
+		t.Fatalf("unexpected day1 Shanghai row: %+v", shRows[0])
+	}
+	if shRows[1].Day != "2026-12-02" || shRows[1].Totals.Executions != 1 {
+		t.Fatalf("unexpected day2 Shanghai row: %+v", shRows[1])
+	}
+
+	// Hourly granularity in Asia/Shanghai reports hours 23 and 0.
+	hrRows, hrTotal, hrMode, errHR := s.Rollups(Query{From: "2026-12-01", To: "2026-12-02", TZ: "Asia/Shanghai", Granularity: "hour"})
+	if errHR != nil || hrTotal != 2 || hrMode != "events_tz" {
+		t.Fatalf("unexpected hourly rollup: rows=%+v total=%d mode=%q err=%v", hrRows, hrTotal, hrMode, errHR)
+	}
+	if hrRows[0].Hour == nil || *hrRows[0].Hour != 23 || hrRows[1].Hour == nil || *hrRows[1].Hour != 0 {
+		t.Fatalf("unexpected hourly buckets: %+v", hrRows)
+	}
+
+	// Invalid timezone and granularity must be rejected.
+	if _, _, _, errBadTZ := s.Rollups(Query{TZ: "Not/A_Zone"}); errBadTZ == nil {
+		t.Fatal("expected invalid timezone error")
+	}
+	if _, _, _, errBadGran := s.Rollups(Query{Granularity: "minute"}); errBadGran == nil {
+		t.Fatal("expected invalid granularity error")
+	}
+}

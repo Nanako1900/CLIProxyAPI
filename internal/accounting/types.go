@@ -127,6 +127,20 @@ type DailyTotal struct {
 	Totals    Totals `json:"totals"`
 }
 
+type RollupRow struct {
+	AccountID    string `json:"account_uid"`
+	Provider     string `json:"provider"`
+	Label        string `json:"label,omitempty"`
+	PoolID       string `json:"pool_id,omitempty"`
+	ChannelGroup string `json:"channel_group,omitempty"`
+	Day          string `json:"day"`
+	Hour         *int   `json:"hour,omitempty"`
+	Model        string `json:"model"`
+	Currency     string `json:"currency,omitempty"`
+	TZMode       string `json:"tz_mode"`
+	Totals       Totals `json:"totals"`
+}
+
 type Status struct {
 	Enabled        bool      `json:"enabled"`
 	Available      bool      `json:"available"`
@@ -142,11 +156,13 @@ type Status struct {
 }
 
 type Query struct {
-	From     string
-	To       string
-	Model    string
-	Provider string
-	Sort     string
-	Offset   int
-	Limit    int
+	From        string
+	To          string
+	Model       string
+	Provider    string
+	Sort        string
+	TZ          string
+	Granularity string
+	Offset      int
+	Limit       int
 }
