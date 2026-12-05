@@ -19,6 +19,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
@@ -1103,4 +1104,203 @@ func TestListPluginsExposesOAuthProviderEntriesWithFallbackAndSanitization(t *te
 		p.OAuthProviderEntries[1].Logo != "https://default.example/logo.svg?x=1&amp;y=2" {
 		t.Fatalf("entry[1] = %#v, want fallback to Metadata.Name and Metadata.Logo", p.OAuthProviderEntries[1])
 	}
+}
+
+func TestV8PluginStartLoginUnsupportedReturnsNotImplemented(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const sessionProxy = "socks5h://alice:s3cr3t@proxy.example.test:1080"
+
+	cases := []struct {
+		name           string
+		startErr       error
+		proxyURL       string
+		wantStatus     int
+		wantError      string
+		wantNotContain []string
+	}{
+		{
+			name:       "unsupported error code surfaces plugin guidance",
+			startErr:   pluginabi.NewError("unsupported", "opencode-go login is unsupported; configure a manual api key"),
+			proxyURL:   sessionProxy,
+			wantStatus: http.StatusNotImplemented,
+			wantError:  "opencode-go login is unsupported; configure a manual api key",
+		},
+		{
+			name:       "not_implemented error code surfaces plugin guidance",
+			startErr:   pluginabi.NewError(pluginabi.ErrorCodeNotImplemented, "configure credentials in plugin settings"),
+			wantStatus: http.StatusNotImplemented,
+			wantError:  "configure credentials in plugin settings",
+		},
+		{
+			name:       "empty unsupported message falls back to default",
+			startErr:   pluginabi.NewError("unsupported", "   "),
+			wantStatus: http.StatusNotImplemented,
+			wantError:  defaultPluginLoginUnsupportedMessage,
+		},
+		{
+			name:       "generic rpc placeholder message falls back to default",
+			startErr:   pluginabi.NewError("unsupported", "plugin call failed"),
+			wantStatus: http.StatusNotImplemented,
+			wantError:  defaultPluginLoginUnsupportedMessage,
+		},
+		{
+			name:       "unknown_method hides rpc method detail behind default message",
+			startErr:   pluginabi.NewError("unknown_method", "unknown method: auth.login.start"),
+			wantStatus: http.StatusNotImplemented,
+			wantError:  defaultPluginLoginUnsupportedMessage,
+		},
+		{
+			name:       "501 status code surfaces plugin guidance",
+			startErr:   pluginabi.NewError("custom_code", "manual api key setup required", http.StatusNotImplemented),
+			wantStatus: http.StatusNotImplemented,
+			wantError:  "manual api key setup required",
+		},
+		{
+			name:       "errors.ErrUnsupported surfaces wrapped message",
+			startErr:   fmt.Errorf("manual api key only: %w", errors.ErrUnsupported),
+			wantStatus: http.StatusNotImplemented,
+			wantError:  "manual api key only: unsupported operation",
+		},
+		{
+			name:           "redacts session proxy credentials and collapses newlines",
+			startErr:       pluginabi.NewError("unsupported", "login unsupported via "+sessionProxy+"\npassword=s3cr3t"),
+			proxyURL:       sessionProxy,
+			wantStatus:     http.StatusNotImplemented,
+			wantNotContain: []string{"s3cr3t", "alice", "\n"},
+		},
+		{
+			name:           "generic plugin start failure stays internal server error",
+			startErr:       errors.New("upstream dial failed with internal details"),
+			wantStatus:     http.StatusInternalServerError,
+			wantError:      "failed to generate authorization url",
+			wantNotContain: []string{"upstream dial failed"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			host := pluginhost.New()
+			host.RegisterPluginForTest("opencode-go-cliproxyapi", pluginapi.Plugin{
+				Capabilities: pluginapi.Capabilities{
+					AuthProvider: &testAuthProvider{
+						identifier: "opencode-go",
+						startLogin: func(_ context.Context, _ pluginapi.AuthLoginStartRequest) (pluginapi.AuthLoginStartResponse, error) {
+							return pluginapi.AuthLoginStartResponse{}, tc.startErr
+						},
+					},
+				},
+			})
+
+			h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir(), Port: 8317}, nil)
+			h.SetPluginHost(host)
+
+			router := gin.New()
+			router.POST("/v8/management/oauth/auth-url", h.StartOAuthV8)
+
+			payload := map[string]any{"provider": "opencode-go"}
+			if tc.proxyURL != "" {
+				payload["proxy_url"] = tc.proxyURL
+			}
+			bodyBytes, errMarshal := json.Marshal(payload)
+			if errMarshal != nil {
+				t.Fatalf("marshal payload: %v", errMarshal)
+			}
+
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v8/management/oauth/auth-url", strings.NewReader(string(bodyBytes))))
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d; body = %s", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+
+			var resp struct {
+				Error string `json:"error"`
+			}
+			if errUnmarshal := json.Unmarshal(rec.Body.Bytes(), &resp); errUnmarshal != nil {
+				t.Fatalf("decode response: %v; body = %s", errUnmarshal, rec.Body.String())
+			}
+			if tc.wantError != "" && resp.Error != tc.wantError {
+				t.Fatalf("error = %q, want %q", resp.Error, tc.wantError)
+			}
+			if tc.wantError == "" && resp.Error == "" {
+				t.Fatalf("error = empty, want non-empty redacted message")
+			}
+			for _, forbidden := range tc.wantNotContain {
+				if strings.Contains(resp.Error, forbidden) {
+					t.Fatalf("error = %q unexpectedly contained %q", resp.Error, forbidden)
+				}
+			}
+		})
+	}
+
+	t.Run("v8 GET plugin login route returns 501 with plugin guidance", func(t *testing.T) {
+		host := pluginhost.New()
+		host.RegisterPluginForTest("opencode-go-cliproxyapi", pluginapi.Plugin{
+			Capabilities: pluginapi.Capabilities{
+				AuthProvider: &testAuthProvider{
+					identifier: "opencode-go",
+					startLogin: func(_ context.Context, _ pluginapi.AuthLoginStartRequest) (pluginapi.AuthLoginStartResponse, error) {
+						return pluginapi.AuthLoginStartResponse{}, pluginabi.NewError("unsupported", "opencode-go login is unsupported; configure a manual api key")
+					},
+				},
+			},
+		})
+
+		h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir(), Port: 8317}, nil)
+		h.SetPluginHost(host)
+
+		router := gin.New()
+		router.GET("/v8/management/oauth/auth-url", h.StartOAuthV8)
+
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v8/management/oauth/auth-url?provider=opencode-go", nil))
+		if rec.Code != http.StatusNotImplemented {
+			t.Fatalf("v8 GET status = %d, want %d; body = %s", rec.Code, http.StatusNotImplemented, rec.Body.String())
+		}
+		var resp struct {
+			Error string `json:"error"`
+		}
+		if errUnmarshal := json.Unmarshal(rec.Body.Bytes(), &resp); errUnmarshal != nil {
+			t.Fatalf("decode v8 GET response: %v", errUnmarshal)
+		}
+		if resp.Error != "opencode-go login is unsupported; configure a manual api key" {
+			t.Fatalf("v8 GET error = %q, want plugin guidance", resp.Error)
+		}
+	})
+
+	t.Run("legacy v0 management route keeps frozen error response", func(t *testing.T) {
+		host := pluginhost.New()
+		host.RegisterPluginForTest("opencode-go-cliproxyapi", pluginapi.Plugin{
+			Capabilities: pluginapi.Capabilities{
+				AuthProvider: &testAuthProvider{
+					identifier: "opencode-go",
+					startLogin: func(_ context.Context, _ pluginapi.AuthLoginStartRequest) (pluginapi.AuthLoginStartResponse, error) {
+						return pluginapi.AuthLoginStartResponse{}, pluginabi.NewError("unsupported", "opencode-go login is unsupported; configure a manual api key")
+					},
+				},
+			},
+		})
+
+		h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir(), Port: 8317}, nil)
+		h.SetPluginHost(host)
+
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/v0/management/opencode-go-auth-url", nil)
+		if !h.ServePluginAuthURL(ctx) {
+			t.Fatal("ServePluginAuthURL() = false, want true")
+		}
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("v0 status = %d, want %d; body = %s", rec.Code, http.StatusInternalServerError, rec.Body.String())
+		}
+		var resp struct {
+			Error string `json:"error"`
+		}
+		if errUnmarshal := json.Unmarshal(rec.Body.Bytes(), &resp); errUnmarshal != nil {
+			t.Fatalf("decode v0 response: %v", errUnmarshal)
+		}
+		if resp.Error != "failed to generate authorization url" {
+			t.Fatalf("v0 error = %q, want %q", resp.Error, "failed to generate authorization url")
+		}
+	})
 }

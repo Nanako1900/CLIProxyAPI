@@ -11,13 +11,16 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	log "github.com/sirupsen/logrus"
 )
 
 const (
-	anthropicCallbackPort = 54545
-	codexCallbackPort     = 1455
+	anthropicCallbackPort                = 54545
+	codexCallbackPort                    = 1455
+	defaultPluginLoginUnsupportedMessage = "oauth login is not supported by this provider"
 )
 
 type callbackForwarder struct {
@@ -179,8 +182,10 @@ func (h *Handler) ServePluginAuthURL(c *gin.Context) bool {
 	if host == nil {
 		return false
 	}
+	isV8Path := strings.TrimSpace(c.Request.URL.Path) == "/v8/management/oauth/auth-url"
+	isV8 := c.GetBool(ConfigV8ContextKey) || isV8Path
 	provider, ok := pluginAuthProviderFromURL(c.Request.URL)
-	if !ok && strings.TrimSpace(c.Request.URL.Path) == "/v8/management/oauth/auth-url" {
+	if !ok && isV8 {
 		normalized, errNormalize := NormalizePluginOAuthCallbackProvider(oauthSessionProviderFromContext(c))
 		if errNormalize == nil {
 			provider, ok = normalized, true
@@ -197,7 +202,7 @@ func (h *Handler) ServePluginAuthURL(c *gin.Context) bool {
 	}
 	callbackPath := "/v0/management/oauth-callback"
 	query := c.Request.URL.Query()
-	if c.Request.URL.Path == "/v8/management/oauth/auth-url" {
+	if isV8 {
 		callbackPath = "/v8/management/oauth/callback"
 		query.Del("provider")
 	}
@@ -223,6 +228,13 @@ func (h *Handler) ServePluginAuthURL(c *gin.Context) bool {
 		return false
 	}
 	if errStart != nil {
+		if isV8 {
+			if msg, unsupported := pluginStartLoginUnsupportedError(errStart, sessionProxyURL); unsupported {
+				log.WithField("provider", provider).Warnf("plugin auth login unsupported: %s", msg)
+				c.JSON(http.StatusNotImplemented, gin.H{"error": msg})
+				return true
+			}
+		}
 		log.Errorf("failed to start plugin auth login: %s", redactSessionProxyInString(errStart.Error(), sessionProxyURL))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate authorization url"})
 		return true
@@ -253,6 +265,41 @@ func (h *Handler) ServePluginAuthURL(c *gin.Context) bool {
 	}
 	c.JSON(http.StatusOK, respPayload)
 	return true
+}
+
+func pluginStartLoginUnsupportedError(err error, sessionProxyURL string) (string, bool) {
+	if err == nil {
+		return "", false
+	}
+	var codedErr interface{ ErrorCode() string }
+	if errors.As(err, &codedErr) && codedErr != nil {
+		switch strings.ToLower(strings.TrimSpace(codedErr.ErrorCode())) {
+		case "unsupported",
+			pluginabi.ErrorCodeNotImplemented,
+			"login_unsupported",
+			"oauth_unsupported":
+			return formatPluginStartLoginUnsupportedMessage(err.Error(), sessionProxyURL), true
+		case "unknown_method", "method_not_found", "unsupported_method":
+			return defaultPluginLoginUnsupportedMessage, true
+		}
+	}
+	var statusErr interface{ StatusCode() int }
+	if errors.As(err, &statusErr) && statusErr != nil && statusErr.StatusCode() == http.StatusNotImplemented {
+		return formatPluginStartLoginUnsupportedMessage(err.Error(), sessionProxyURL), true
+	}
+	if errors.Is(err, errors.ErrUnsupported) {
+		return formatPluginStartLoginUnsupportedMessage(err.Error(), sessionProxyURL), true
+	}
+	return "", false
+}
+
+func formatPluginStartLoginUnsupportedMessage(raw, sessionProxyURL string) string {
+	redacted := redactSessionProxyInString(raw, sessionProxyURL)
+	msg := logging.SafeDiagnosticForLog(redacted)
+	if msg == "" || strings.EqualFold(msg, "plugin call failed") {
+		return defaultPluginLoginUnsupportedMessage
+	}
+	return msg
 }
 
 func queryValuesToMetadata(values url.Values) map[string]any {
