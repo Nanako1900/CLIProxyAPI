@@ -1176,97 +1176,10 @@ func validateClaudeMidSystemMessageModelDoc(doc *ojson.Doc, confirmedClaudeCode,
 	return newClaudeMidSystemMessageModelError(strings.Clone(doc.Get("model").String()))
 }
 
-// claudeEmptySystemMessageError reports a {"role":"system"} turn whose content
-// contains no blocks and does not carry an effective output_config directive.
-// Anthropic rejects that shape at any position with 400 invalid_request_error.
-type claudeEmptySystemMessageError struct {
-	statusErr
-}
-
-func (claudeEmptySystemMessageError) IsRequestScoped() bool {
-	return true
-}
-
-func newClaudeEmptySystemMessageError(index int) error {
-	return claudeEmptySystemMessageError{statusErr{
-		code: http.StatusBadRequest,
-		msg:  fmt.Sprintf("invalid_request_error: messages.%d: system content must contain at least one block", index),
-	}}
-}
-
-// claudeLeadingSystemMessageError reports a non-directive {"role":"system"}
-// turn at messages[0]. Anthropic rejects that shape on every Claude model, so
-// answering locally avoids an upstream round-trip and keeps credentials healthy.
-type claudeLeadingSystemMessageError struct {
-	statusErr
-}
-
-func (claudeLeadingSystemMessageError) IsRequestScoped() bool {
-	return true
-}
-
-func newClaudeLeadingSystemMessageError() error {
-	return claudeLeadingSystemMessageError{statusErr{
-		code: http.StatusBadRequest,
-		msg: "invalid_request_error: messages.0: use the top-level 'system' parameter for the initial system prompt; " +
-			"the directive-only form (content: [] with output_config) is accepted at any position",
-	}}
-}
-
-func claudeSystemMessageContentEmpty(content ojson.Result) bool {
-	if !content.Exists() || content.Type == ojson.Null {
-		return true
-	}
-	if content.IsArray() {
-		return len(content.Array()) == 0
-	}
-	if content.Type == ojson.String {
-		return strings.TrimSpace(content.String()) == ""
-	}
-	return false
-}
-
-// validateClaudeSystemMessages rejects requests whose final messages contain an
-// invalid {"role":"system"} turn. Anthropic answers these shapes with 400
-// invalid_request_error on every Claude model and client:
-//
-//   - empty content without an effective output_config directive (at any index):
-//     "messages.<idx>: system content must contain at least one block"
-//   - non-directive system content at messages[0]:
-//     "messages.0: use the top-level 'system' parameter for the initial system
-//     prompt; the directive-only form (content: [] with output_config) is
-//     accepted at any position"
-//
-// Errors are request-scoped so no credential is cooled or retried.
+// validateClaudeSystemMessages delegates to helps.ValidateClaudeSystemMessages
+// so all system-message invariants share one implementation with preflight.
 func validateClaudeSystemMessages(payload []byte) error {
-	messages := ojson.GetBytesNoCopy(payload, "messages")
-	if !messages.IsArray() {
-		return nil
-	}
-	var validationErr error
-	idx := 0
-	messages.ForEach(func(_, message ojson.Result) bool {
-		defer func() { idx++ }()
-		if !message.IsObject() {
-			return true
-		}
-		if !strings.EqualFold(strings.TrimSpace(message.Get("role").String()), "system") {
-			return true
-		}
-		if isClaudeSystemDirectiveMessage(message) {
-			return true
-		}
-		if claudeSystemMessageContentEmpty(message.Get("content")) {
-			validationErr = newClaudeEmptySystemMessageError(idx)
-			return false
-		}
-		if idx == 0 {
-			validationErr = newClaudeLeadingSystemMessageError()
-			return false
-		}
-		return true
-	})
-	return validationErr
+	return helps.ValidateClaudeSystemMessages(payload)
 }
 
 // validateClaudeCallerSystemBlocks rejects caller system content that cannot keep
@@ -1510,39 +1423,8 @@ func claudeLeadingUserRunEnd(messageBlocks []ojson.Result, firstUserIdx int) int
 	return insertAt
 }
 
-func hasNonEmptyClaudeOutputConfig(outputConfig ojson.Result) bool {
-	if !outputConfig.Exists() || !outputConfig.IsObject() {
-		return false
-	}
-	hasDirective := false
-	outputConfig.ForEach(func(_, val ojson.Result) bool {
-		switch val.Type {
-		case ojson.Null:
-			return true
-		case ojson.String:
-			if strings.TrimSpace(val.String()) != "" {
-				hasDirective = true
-				return false
-			}
-		case ojson.JSON:
-			if (val.IsObject() && len(val.Map()) > 0) || (val.IsArray() && len(val.Array()) > 0) {
-				hasDirective = true
-				return false
-			}
-		default:
-			hasDirective = true
-			return false
-		}
-		return true
-	})
-	return hasDirective
-}
-
 func isClaudeSystemDirectiveMessage(message ojson.Result) bool {
-	content := message.Get("content")
-	return message.Get("role").String() == "system" &&
-		hasNonEmptyClaudeOutputConfig(message.Get("output_config")) &&
-		content.IsArray() && len(content.Array()) == 0
+	return helps.IsClaudeSystemDirectiveMessage(message)
 }
 
 func claudeMidConversationSystemMessagesAtEnd(payload []byte) bool {

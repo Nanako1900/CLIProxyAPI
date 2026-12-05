@@ -82,6 +82,26 @@ func shouldSanitizeClaudeMessagesForUpstream(baseModel string) bool {
 	return sigcompat.SignatureProviderFromModelName(baseModel) == sigcompat.SignatureProviderClaude
 }
 
+func claudeMessagesSanitizeTargetModel(baseModel, upstreamModel string) string {
+	if shouldSanitizeClaudeMessagesForUpstream(baseModel) {
+		return baseModel
+	}
+	if shouldSanitizeClaudeMessagesForUpstream(upstreamModel) {
+		return upstreamModel
+	}
+	return baseModel
+}
+
+func claudePreflightCacheScope(auth *cliproxyauth.Auth) string {
+	if auth == nil {
+		return ""
+	}
+	if poolID := strings.TrimSpace(auth.AccountPoolID()); poolID != "" {
+		return "pool:" + poolID
+	}
+	return ""
+}
+
 func sanitizeClaudeMessagesForClaudeUpstreamWithDebug(ctx context.Context, body []byte, baseModel string, preserveEmptyThinkingBlocks ...bool) []byte {
 	doc := ojson.NewDoc(body)
 	if !sanitizeClaudeMessagesForClaudeUpstreamWithDebugDoc(ctx, doc, baseModel, preserveEmptyThinkingBlocks...) {
