@@ -338,24 +338,173 @@ func (p *poolRPMLimiter) usedForAuth(authID string, now time.Time) int {
 	return len(p.pruneLocked(authID, now))
 }
 
+func (p *poolRPMLimiter) nextSlotSeconds(authID string, now time.Time) int {
+	if p == nil || authID == "" {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.policy.Enabled() {
+		return 0
+	}
+	return p.nextSlotSecondsLocked(authID, now)
+}
+
+func (p *poolRPMLimiter) nextSlotSecondsLocked(authID string, now time.Time) int {
+	limit := p.policy.PerAccountRPM
+	if limit <= 0 {
+		return 0
+	}
+	entries := p.pruneLocked(authID, now)
+	if len(entries) < limit {
+		return 0
+	}
+	excess := len(entries) - limit
+	wait := entries[excess].at.Add(poolRPMWindow).Sub(now)
+	if wait <= 0 {
+		return 0
+	}
+	seconds := int(math.Ceil(wait.Seconds()))
+	if seconds < 1 {
+		return 1
+	}
+	return seconds
+}
+
 func (p *poolRPMLimiter) snapshot(now time.Time) (queued int, limit int, usedByAuth map[string]int) {
+	queued, limit, usedByAuth, _ = p.snapshotDetailed(now)
+	return queued, limit, usedByAuth
+}
+
+func (p *poolRPMLimiter) snapshotDetailed(now time.Time) (queued int, limit int, usedByAuth map[string]int, resetSecondsByAuth map[string]int) {
 	if p == nil {
-		return 0, 0, nil
+		return 0, 0, nil, nil
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	queued = len(p.queue)
 	limit = p.policy.PerAccountRPM
 	if !p.policy.Enabled() {
-		return queued, 0, nil
+		return queued, 0, nil, nil
 	}
 	usedByAuth = make(map[string]int, len(p.windows))
 	for authID := range p.windows {
-		if count := len(p.pruneLocked(authID, now)); count > 0 {
-			usedByAuth[authID] = count
+		if entries := p.pruneLocked(authID, now); len(entries) > 0 {
+			usedByAuth[authID] = len(entries)
+			if len(entries) >= limit {
+				excess := len(entries) - limit
+				wait := entries[excess].at.Add(poolRPMWindow).Sub(now)
+				if wait > 0 {
+					if resetSecondsByAuth == nil {
+						resetSecondsByAuth = make(map[string]int)
+					}
+					seconds := int(math.Ceil(wait.Seconds()))
+					if seconds < 1 {
+						seconds = 1
+					}
+					resetSecondsByAuth[authID] = seconds
+				}
+			}
 		}
 	}
-	return queued, limit, usedByAuth
+	return queued, limit, usedByAuth, resetSecondsByAuth
+}
+
+// authRPMTracker observes 60-second sliding-window request counts per credential
+// regardless of whether a pool configures a hard per-account RPM cap.
+type authRPMTracker struct {
+	mu        sync.Mutex
+	nextToken uint64
+	windows   map[string][]poolRPMEntry
+}
+
+func newAuthRPMTracker() *authRPMTracker {
+	return &authRPMTracker{windows: make(map[string][]poolRPMEntry)}
+}
+
+func (t *authRPMTracker) pruneLocked(authID string, now time.Time) []poolRPMEntry {
+	entries := t.windows[authID]
+	if len(entries) == 0 {
+		return nil
+	}
+	cutoff := now.Add(-poolRPMWindow)
+	drop := 0
+	for drop < len(entries) && !entries[drop].at.After(cutoff) {
+		drop++
+	}
+	if drop > 0 {
+		if drop >= len(entries) {
+			delete(t.windows, authID)
+			return nil
+		}
+		remaining := make([]poolRPMEntry, len(entries)-drop)
+		copy(remaining, entries[drop:])
+		t.windows[authID] = remaining
+		entries = remaining
+	}
+	return entries
+}
+
+func (t *authRPMTracker) record(authID string, now time.Time) uint64 {
+	if t == nil || authID == "" {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.nextToken++
+	token := t.nextToken
+	entries := t.pruneLocked(authID, now)
+	t.windows[authID] = append(entries, poolRPMEntry{at: now, token: token})
+	if len(t.windows) > 1024 {
+		for id := range t.windows {
+			t.pruneLocked(id, now)
+		}
+	}
+	return token
+}
+
+func (t *authRPMTracker) refund(authID string, token uint64) {
+	if t == nil || authID == "" || token == 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	entries := t.windows[authID]
+	for i := len(entries) - 1; i >= 0; i-- {
+		if entries[i].token == token {
+			entries = append(entries[:i], entries[i+1:]...)
+			break
+		}
+	}
+	if len(entries) == 0 {
+		delete(t.windows, authID)
+	} else {
+		t.windows[authID] = entries
+	}
+}
+
+func (t *authRPMTracker) usedForAuth(authID string, now time.Time) int {
+	if t == nil || authID == "" {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.pruneLocked(authID, now))
+}
+
+func (t *authRPMTracker) snapshot(now time.Time) map[string]int {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make(map[string]int, len(t.windows))
+	for authID := range t.windows {
+		if count := len(t.pruneLocked(authID, now)); count > 0 {
+			out[authID] = count
+		}
+	}
+	return out
 }
 
 func uniqueOrderedIDs(ids []string) ([]string, map[string]struct{}) {

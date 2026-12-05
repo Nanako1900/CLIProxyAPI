@@ -1752,6 +1752,30 @@ func (s *SessionAffinitySelector) Trees() *cliproxysession.InMemorySessionTreeSt
 // Note: The cache key includes provider, session ID, and model to handle cases where
 // a session uses multiple models (e.g., gemini-2.5-pro and gemini-3-flash-preview)
 // that may be supported by different auth credentials, and to avoid cross-provider conflicts.
+type sessionAffinityTraceKey struct{}
+
+type sessionAffinityTrace struct {
+	outcome     string
+	boundAuthID string
+}
+
+func withSessionAffinityTrace(ctx context.Context, trace *sessionAffinityTrace) context.Context {
+	if trace == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, sessionAffinityTraceKey{}, trace)
+}
+
+func recordSessionAffinityTrace(ctx context.Context, outcome, boundAuthID string) {
+	if ctx == nil {
+		return
+	}
+	if trace, ok := ctx.Value(sessionAffinityTraceKey{}).(*sessionAffinityTrace); ok && trace != nil {
+		trace.outcome = outcome
+		trace.boundAuthID = boundAuthID
+	}
+}
+
 func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth) (selected *Auth, errPick error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1815,6 +1839,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			return nil, errAvailable
 		}
 		entry.Debugf("session-affinity: no session ID extracted, falling back to default selector | provider=%s model=%s", provider, model)
+		recordSessionAffinityTrace(ctx, "no_session", "")
 		return s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, &reservation)
 	}
 
@@ -1864,12 +1889,14 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		for _, auth := range available {
 			if auth.ID == cachedAuthID {
 				bind(auth.ID, true)
+				recordSessionAffinityTrace(ctx, "hit", auth.ID)
 				entry.Infof("session-affinity: cache hit | session=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), auth.ID, provider, model)
 				return s.pickWithAffinityReservation(ctx, provider, model, opts, available, auth, &reservation)
 			}
 		}
 		if s.rebindOnNever && !planExcludesBinding(ctx, cachedAuthID) {
 			bind(cachedAuthID, false)
+			recordSessionAffinityTrace(ctx, "bound_unavailable", cachedAuthID)
 			errBound := s.unavailableBoundAuthError(ctx, availabilityCandidates, model, cachedAuthID, now)
 			entry.Infof("session-affinity: cache hit but bound auth unavailable, refusing failover | session=%s bound_auth=%s code=%s provider=%s model=%s", truncateSessionID(primaryID), cachedAuthID, errBound.Code, provider, model)
 			return nil, errBound
@@ -1890,10 +1917,12 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		}
 		if s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, cachedAuthID, now) {
 			bind(cachedAuthID, false)
+			recordSessionAffinityTrace(ctx, "spillover", cachedAuthID)
 			entry.Infof("session-affinity: cache hit but auth transiently unavailable, failover without rebinding | session=%s bound_auth=%s failover_auth=%s provider=%s model=%s", truncateSessionID(primaryID), cachedAuthID, auth.ID, provider, model)
 			return auth, nil
 		}
 		bind(auth.ID, true)
+		recordSessionAffinityTrace(ctx, "rebind", cachedAuthID)
 		entry.Infof("session-affinity: cache hit but auth unavailable, reselected | session=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), auth.ID, provider, model)
 		return auth, nil
 	}
@@ -1914,6 +1943,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			for _, auth := range available {
 				if auth.ID == parentAuthID {
 					bind(auth.ID, true)
+					recordSessionAffinityTrace(ctx, "hit_parent", auth.ID)
 					entry.Infof("session-affinity: guardian inherited parent binding | session=%s parent=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), truncateSessionID(fallbackID), auth.ID, provider, model)
 					return s.pickWithAffinityReservation(ctx, provider, model, opts, available, auth, &reservation)
 				}
@@ -1928,6 +1958,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 				if auth.ID == cachedAuthID {
 					if !isSubagent || s.subagentAffinity {
 						bind(auth.ID, true)
+						recordSessionAffinityTrace(ctx, "hit_parent", auth.ID)
 						if isFork {
 							entry.Infof("session-affinity: fork cache hit | session=%s parent=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), truncateSessionID(fallbackID), auth.ID, provider, model)
 						} else {
@@ -1939,6 +1970,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			}
 			if !isSubagent && !isFork && s.rebindOnNever && !planExcludesBinding(ctx, cachedAuthID) {
 				bind(cachedAuthID, false)
+				recordSessionAffinityTrace(ctx, "bound_unavailable", cachedAuthID)
 				errBound := s.unavailableBoundAuthError(ctx, availabilityCandidates, model, cachedAuthID, now)
 				entry.Infof("session-affinity: fallback cache hit but bound auth unavailable, refusing failover | session=%s fallback=%s bound_auth=%s code=%s provider=%s model=%s", truncateSessionID(primaryID), truncateSessionID(fallbackID), cachedAuthID, errBound.Code, provider, model)
 				return nil, errBound
@@ -1955,6 +1987,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 					notifyAccountSwitch(opts.Metadata, true, resolveBoundAuthSwitchReason(ctx, availabilityCandidates, model, cachedAuthID, now))
 				}
 				bind(cachedAuthID, false)
+				recordSessionAffinityTrace(ctx, "spillover", cachedAuthID)
 				entry.Infof("session-affinity: fallback cache hit but auth transiently unavailable, failover without rebinding | session=%s fallback=%s bound_auth=%s failover_auth=%s provider=%s model=%s", truncateSessionID(primaryID), truncateSessionID(fallbackID), cachedAuthID, auth.ID, provider, model)
 				return auth, nil
 			}
@@ -1976,6 +2009,9 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	}
 	if fallbackSwitchedFrom != "" && auth.ID != fallbackSwitchedFrom {
 		notifyAccountSwitch(opts.Metadata, true, resolveBoundAuthSwitchReason(ctx, availabilityCandidates, model, fallbackSwitchedFrom, now))
+		recordSessionAffinityTrace(ctx, "rebind", fallbackSwitchedFrom)
+	} else {
+		recordSessionAffinityTrace(ctx, "new_binding", "")
 	}
 	bind(auth.ID, true)
 	if isFork && fallbackID != "" {
@@ -2061,6 +2097,9 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 				entry.Infof("session-affinity: LCP cache hit | session=%s prefix=%d auth=%s provider=%s model=%s", truncateSessionID(match.SessionID), match.PrefixLength, auth.ID, provider, model)
 			}
 			picked, errPick := s.pickWithAffinityReservation(ctx, provider, model, opts, available, auth, reservation)
+			if errPick == nil && picked != nil {
+				recordSessionAffinityTrace(ctx, "lcp_hit", picked.ID)
+			}
 			return picked, true, errPick
 		}
 		matchedBoundAuthID = match.AuthID
@@ -2089,6 +2128,7 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 				}
 			}
 			errBound := s.unavailableBoundAuthError(ctx, availabilityCandidates, model, match.AuthID, now)
+			recordSessionAffinityTrace(ctx, "bound_unavailable", match.AuthID)
 			entry.Infof("session-affinity: LCP cache hit but bound auth unavailable, refusing failover | session=%s bound_auth=%s code=%s provider=%s model=%s", truncateSessionID(match.SessionID), match.AuthID, errBound.Code, provider, model)
 			return nil, true, errBound
 		}
@@ -2110,6 +2150,13 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 	}
 	if matchedBoundAuthID != "" && auth.ID != matchedBoundAuthID {
 		notifyAccountSwitch(opts.Metadata, true, resolveBoundAuthSwitchReason(ctx, availabilityCandidates, model, matchedBoundAuthID, now))
+	}
+	if preservedAuthID != "" {
+		recordSessionAffinityTrace(ctx, "spillover", preservedAuthID)
+	} else if matchedBoundAuthID != "" && auth.ID != matchedBoundAuthID {
+		recordSessionAffinityTrace(ctx, "rebind", matchedBoundAuthID)
+	} else {
+		recordSessionAffinityTrace(ctx, "new_binding", "")
 	}
 	bindAuthID := auth.ID
 	if preservedAuthID != "" {

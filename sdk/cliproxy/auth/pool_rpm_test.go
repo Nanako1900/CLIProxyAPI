@@ -569,3 +569,109 @@ func TestPoolRPMRefundsOnLocalPreUpstreamRequestScopedRejection(t *testing.T) {
 		t.Fatalf("upstream-attempted error should have committed RPM slot, got %v", err)
 	}
 }
+
+func TestPoolObservedRPMWithoutCapAndDecisionTrace(t *testing.T) {
+	m, e, cfg := scheduledTestManager(t)
+	a1, _ := m.GetByID("pool-a1")
+	a2, _ := m.GetByID("pool-a2")
+	p := cfg.AccountPools.Pools[0].Scheduling
+	p.ActivePolicy.Selection.Algorithm = "round-robin"
+	p.ActivePolicy.Affinity = config.PoolAffinityPolicy{Enabled: true, TTL: "1h", Subagents: true, RebindOn: "quota"}
+	p.ActivePolicy.RateLimit = config.PoolRateLimitPolicy{}
+	p.ActivePolicy.Tiers = []config.PoolTier{
+		{
+			ID:       "primary",
+			Priority: 100,
+			Members: []config.PoolTierMember{
+				{CredentialRef: PoolCredentialRef(a1), Weight: 1},
+				{CredentialRef: PoolCredentialRef(a2), Weight: 1},
+			},
+		},
+	}
+	p.Revision++
+	p.PolicyRevision++
+	m.SetConfig(cfg)
+
+	opts := executor.Options{Headers: http.Header{"X-Session-Id": []string{"trace-session"}}}
+	first, err := scheduledCall(m, e, "basic", opts)
+	if err != nil || first != "pool-a1" {
+		t.Fatalf("first=%q err=%v", first, err)
+	}
+	second, err := scheduledCall(m, e, "basic", opts)
+	if err != nil || second != "pool-a1" {
+		t.Fatalf("second=%q err=%v", second, err)
+	}
+
+	view, ok := m.PoolSchedulingView("basic")
+	if !ok {
+		t.Fatal("missing view")
+	}
+	if view.Metrics.RPMUsedTotal != 2 || view.Metrics.RPMCapacityTotal != 0 {
+		t.Fatalf("expected observed RPMUsedTotal=2 without cap, got %+v", view.Metrics)
+	}
+	memberRPM := map[string]int{}
+	for _, member := range view.Members {
+		memberRPM[member.ID] = member.RPMUsed
+		if member.RPMLimit != 0 {
+			t.Fatalf("expected RPMLimit=0, got %+v", member)
+		}
+	}
+	if memberRPM["pool-a1"] != 2 || memberRPM["pool-a2"] != 0 {
+		t.Fatalf("unexpected uncapped member RPM: %+v", memberRPM)
+	}
+	metricsSnap := m.AccountRuntimeMetricsSnapshot()
+	if metricsSnap["pool-a1"].RPMUsed != 2 {
+		t.Fatalf("expected AccountRuntimeMetricsSnapshot RPMUsed=2, got %+v", metricsSnap["pool-a1"])
+	}
+	if len(view.Recent) < 2 {
+		t.Fatalf("expected 2 recent decisions, got %d", len(view.Recent))
+	}
+	d1, d2 := view.Recent[0].Detail, view.Recent[1].Detail
+	if d1 == nil || d1.SelectionMode != "policy_algorithm" || d1.TierID != "primary" || d1.EligibleInTier != 2 {
+		t.Fatalf("unexpected first decision detail: %+v", d1)
+	}
+	if d2 == nil || d2.SelectionMode != "affinity_hit" || d2.Affinity != "hit" || d2.BoundRef != PoolCredentialRef(a1) {
+		t.Fatalf("unexpected second decision detail: %+v", d2)
+	}
+	if len(d2.Candidates) != 2 || d2.Candidates[0].Status != "selected" || d2.Candidates[1].Status != "runner_up" {
+		t.Fatalf("unexpected candidates in decision detail: %+v", d2.Candidates)
+	}
+
+	// Enable 1 RPM cap and verify spillover trace records bound_ref + rpm_limited candidate + explain metadata.
+	configurePoolRPM(m, cfg, 0, config.PoolRateLimitPolicy{PerAccountRPM: 1, MaxQueued: 0, MaxWait: "0s"}, func(pol *config.PoolPolicy) {
+		pol.Selection.Algorithm = "round-robin"
+		pol.Affinity = config.PoolAffinityPolicy{Enabled: true, TTL: "1h", Subagents: true, RebindOn: "quota"}
+	})
+	clock := newFakeRPMClock(time.Date(2026, 12, 5, 14, 0, 0, 0, time.UTC))
+	r := m.runtimeForPool(poolTestContext("basic"))
+	r.rpm.nowFunc = clock.Now
+	r.rpm.afterFunc = clock.AfterFunc
+
+	if _, err := scheduledCall(m, e, "basic", opts); err != nil {
+		t.Fatal(err)
+	}
+	spilloverPick, err := scheduledCall(m, e, "basic", opts)
+	if err != nil || spilloverPick != "pool-a2" {
+		t.Fatalf("expected spillover to pool-a2, got %q err=%v", spilloverPick, err)
+	}
+	viewCapped, _ := m.PoolSchedulingView("basic")
+	last := viewCapped.Recent[len(viewCapped.Recent)-1]
+	if last.Detail == nil || last.Detail.SelectionMode != "affinity_spillover" || last.Detail.BoundRef != PoolCredentialRef(a1) || last.Detail.ExcludedSummary["rpm_limited"] != 1 {
+		t.Fatalf("expected affinity_spillover detail, got %+v", last.Detail)
+	}
+	if viewCapped.Metrics.RPMCapacityTotal != 2 || viewCapped.Metrics.RPMUsedTotal != 2 {
+		t.Fatalf("expected capped pool totals 2/2, got %+v", viewCapped.Metrics)
+	}
+	for _, member := range viewCapped.Members {
+		if member.RPMUsed != 1 || member.RPMLimit != 1 || member.RPMResetSeconds <= 0 {
+			t.Fatalf("expected saturated member with reset seconds, got %+v", member)
+		}
+	}
+	explain, err := m.ExplainPool("basic", "pool-test-model", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if explain.SelectionMode != "rejected" || explain.ExcludedSummary["rpm_limited"] != 2 {
+		t.Fatalf("unexpected saturated explain: %+v", explain)
+	}
+}

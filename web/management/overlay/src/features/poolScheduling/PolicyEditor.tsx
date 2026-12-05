@@ -8,22 +8,30 @@ import {
   applyRulePreset,
   effectiveRulePreset,
   movePolicyMember,
+  type PolicyFieldErrors,
   type PoolPolicy,
   type PoolRateLimit,
   type PoolRulePreset,
   type SchedulingMember,
 } from '@/services/api/poolScheduling';
+import { RpmBadge } from './RpmBadge';
 import styles from './PoolSchedulingPage.module.scss';
+
+const advancedErrorPrefixes = ['affinity.', 'retry.', 'admission.'];
 
 export function PolicyEditor({
   policy,
   members,
   disabled,
+  fieldErrors = {},
+  onSwitchToExperiment,
   onChange,
 }: {
   policy: PoolPolicy;
   members: SchedulingMember[];
   disabled: boolean;
+  fieldErrors?: PolicyFieldErrors;
+  onSwitchToExperiment?: () => void;
   onChange: (next: PoolPolicy) => void;
 }) {
   const { t } = useTranslation();
@@ -40,6 +48,13 @@ export function PolicyEditor({
     'max-wait': '0s',
   };
   const showRateLimit = rulePreset === 'gpt-rpm-guard' || rateLimit['per-account-rpm'] > 0;
+  const hasAdvancedError = Object.keys(fieldErrors).some((key) =>
+    advancedErrorPrefixes.some((prefix) => key.startsWith(prefix))
+  );
+
+  const errText = (key: string) =>
+    fieldErrors[key] ? t(`pool_scheduling.${fieldErrors[key]}`) : undefined;
+
   const updateRateLimit = (patch: Partial<PoolRateLimit>) => {
     const next: PoolRateLimit = {
       'per-account-rpm': rateLimit['per-account-rpm'],
@@ -54,7 +69,8 @@ export function PolicyEditor({
     label: string,
     value: string,
     options: string[],
-    change: (value: string) => void
+    change: (value: string) => void,
+    errorKey?: string
   ) => (
     <label className={styles.field}>
       <span>{t(`pool_scheduling.${label}`)}</span>
@@ -62,9 +78,11 @@ export function PolicyEditor({
         ariaLabel={t(`pool_scheduling.${label}`)}
         value={value}
         disabled={disabled}
+        ariaInvalid={errorKey && fieldErrors[errorKey] ? true : undefined}
         onChange={change}
-        options={options.map((value) => ({ value, label: t(`pool_scheduling.value_${value}`) }))}
+        options={options.map((item) => ({ value: item, label: t(`pool_scheduling.value_${item}`) }))}
       />
+      {errorKey && errText(errorKey) && <div className="error-box">{errText(errorKey)}</div>}
     </label>
   );
   const numberField = (
@@ -72,17 +90,22 @@ export function PolicyEditor({
     value: number,
     max: number,
     change: (value: number) => void,
-    min = 0
+    min = 0,
+    errorKey?: string
   ) => (
     <Input
       type="number"
       label={t(`pool_scheduling.${label}`)}
-      value={value}
+      value={Number.isFinite(value) ? value : ''}
       min={min}
       max={max}
       step={1}
       disabled={disabled}
-      onChange={(event) => change(Number(event.target.value))}
+      error={errorKey ? errText(errorKey) : undefined}
+      onChange={(event) => {
+        const raw = event.target.value;
+        change(raw === '' ? 0 : Number(raw));
+      }}
     />
   );
   const tierFor = (ref: string) =>
@@ -92,8 +115,9 @@ export function PolicyEditor({
     .flatMap((tier) => tier.members)
     .filter((member) => !refs.has(member['credential-ref']));
   const filtered = members.filter((member) =>
-    `${member.name} ${member.provider}`.toLowerCase().includes(search.toLowerCase())
+    `${member.name} ${member.provider} ${member.id}`.toLowerCase().includes(search.toLowerCase())
   );
+
   return (
     <div className={styles.stack}>
       <div className={styles.formGrid}>
@@ -118,7 +142,8 @@ export function PolicyEditor({
                     }
                   : {}),
               },
-            })
+            }),
+          'selection.algorithm'
         )}
         {field('unlisted', policy['unlisted-members'], ['disabled', 'fallback'], (value) =>
           onChange({ ...policy, 'unlisted-members': value as 'disabled' | 'fallback' })
@@ -130,15 +155,22 @@ export function PolicyEditor({
               rateLimit['per-account-rpm'],
               100000,
               (value) => updateRateLimit({ 'per-account-rpm': value }),
-              rulePreset === 'gpt-rpm-guard' ? 1 : 0
+              rulePreset === 'gpt-rpm-guard' ? 1 : 0,
+              'rate-limit.per-account-rpm'
             )}
-            {numberField('rpm_max_queued', rateLimit['max-queued'], 10000, (value) =>
-              updateRateLimit({ 'max-queued': value })
+            {numberField(
+              'rpm_max_queued',
+              rateLimit['max-queued'],
+              10000,
+              (value) => updateRateLimit({ 'max-queued': value }),
+              0,
+              'rate-limit.max-queued'
             )}
             <Input
               label={t('pool_scheduling.rpm_max_wait')}
               value={rateLimit['max-wait'] ?? '0s'}
               disabled={disabled}
+              error={errText('rate-limit.max-wait')}
               onChange={(event) => updateRateLimit({ 'max-wait': event.target.value })}
             />
           </>
@@ -164,12 +196,14 @@ export function PolicyEditor({
                   ...policy,
                   selection: { ...policy.selection, 'soft-limit-percent': value },
                 }),
-              1
+              1,
+              'selection.soft-limit-percent'
             )}
             <Input
               label={t('pool_scheduling.quota_age')}
               value={policy.selection['max-quota-age'] ?? '5m'}
               disabled={disabled}
+              error={errText('selection.max-quota-age')}
               onChange={(event) =>
                 onChange({
                   ...policy,
@@ -180,6 +214,15 @@ export function PolicyEditor({
           </>
         )}
       </div>
+      {fieldErrors['selection.algorithm'] === 'error_quota_requires_experiment' &&
+        onSwitchToExperiment && (
+          <div className={styles.pending} role="status">
+            <span>{t('pool_scheduling.error_quota_requires_experiment')}</span>
+            <Button variant="secondary" size="sm" onClick={onSwitchToExperiment}>
+              {t('pool_scheduling.open_in_experiments')}
+            </Button>
+          </div>
+        )}
       {showRateLimit && <p className={styles.note}>{t('pool_scheduling.rpm_hint')}</p>}
       {policy.selection.algorithm === 'quota-aware' && (
         <p className={styles.note}>{t('pool_scheduling.quota_hint')}</p>
@@ -257,9 +300,19 @@ export function PolicyEditor({
               <div className={styles.identity}>
                 <strong>{member.name}</strong>
                 <small>
-                  {member.provider} · {t(`pool_scheduling.quota_${member.quota_state}`)}
+                  {member.provider} · {t(`pool_scheduling.quota_${member.quota_state}`)} ·{' '}
+                  {member.ref.slice(0, 13)}
                 </small>
-                <small>{member.ref.slice(0, 17)}</small>
+                <RpmBadge
+                  used={member.rpm_used ?? 0}
+                  limit={member.rpm_limit ?? 0}
+                  resetSeconds={member.rpm_reset_seconds ?? 0}
+                  inFlight={member.in_flight}
+                  disabled={member.disabled}
+                  unavailable={member.unavailable}
+                  cooldownSeconds={member.cooldown_seconds}
+                  compact
+                />
               </div>
               <Select
                 ariaLabel={`${member.name} ${t('pool_scheduling.tiers')}`}
@@ -325,7 +378,7 @@ export function PolicyEditor({
           </Button>
         </div>
       )}
-      <details className={styles.advanced}>
+      <details className={styles.advanced} open={hasAdvancedError || undefined}>
         <summary>{t('pool_scheduling.advanced')}</summary>
         <div className={styles.formGrid}>
           <ToggleSwitch
@@ -340,6 +393,7 @@ export function PolicyEditor({
             label={t('pool_scheduling.affinity_ttl')}
             value={policy.affinity.ttl}
             disabled={disabled}
+            error={errText('affinity.ttl')}
             onChange={(event) =>
               onChange({ ...policy, affinity: { ...policy.affinity, ttl: event.target.value } })
             }
@@ -355,8 +409,13 @@ export function PolicyEditor({
               onChange({ ...policy, affinity: { ...policy.affinity, subagents } })
             }
           />
-          {numberField('extra_rounds', policy.retry['extra-rounds'], 100, (value) =>
-            onChange({ ...policy, retry: { ...policy.retry, 'extra-rounds': value } })
+          {numberField(
+            'extra_rounds',
+            policy.retry['extra-rounds'],
+            100,
+            (value) => onChange({ ...policy, retry: { ...policy.retry, 'extra-rounds': value } }),
+            0,
+            'retry.extra-rounds'
           )}
           {numberField(
             'max_credentials',
@@ -366,7 +425,9 @@ export function PolicyEditor({
               onChange({
                 ...policy,
                 retry: { ...policy.retry, 'max-credentials-per-round': value },
-              })
+              }),
+            0,
+            'retry.max-credentials-per-round'
           )}
           {numberField(
             'max_attempts',
@@ -374,12 +435,14 @@ export function PolicyEditor({
             10000,
             (value) =>
               onChange({ ...policy, retry: { ...policy.retry, 'max-attempts-total': value } }),
-            1
+            1,
+            'retry.max-attempts-total'
           )}
           <Input
             label={t('pool_scheduling.acquire_wait')}
             value={policy.retry['max-acquire-wait']}
             disabled={disabled}
+            error={errText('retry.max-acquire-wait')}
             onChange={(event) =>
               onChange({
                 ...policy,
@@ -387,11 +450,23 @@ export function PolicyEditor({
               })
             }
           />
-          {numberField('max_in_flight', policy.admission['max-in-flight'], 100000, (value) =>
-            onChange({ ...policy, admission: { ...policy.admission, 'max-in-flight': value } })
+          {numberField(
+            'max_in_flight',
+            policy.admission['max-in-flight'],
+            100000,
+            (value) =>
+              onChange({ ...policy, admission: { ...policy.admission, 'max-in-flight': value } }),
+            0,
+            'admission.max-in-flight'
           )}
-          {numberField('max_queued', policy.admission['max-queued'], 10000, (value) =>
-            onChange({ ...policy, admission: { ...policy.admission, 'max-queued': value } })
+          {numberField(
+            'max_queued',
+            policy.admission['max-queued'],
+            10000,
+            (value) =>
+              onChange({ ...policy, admission: { ...policy.admission, 'max-queued': value } }),
+            0,
+            'admission.max-queued'
           )}
         </div>
         <p className={styles.note}>{t('pool_scheduling.retry_hint')}</p>

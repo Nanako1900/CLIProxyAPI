@@ -377,7 +377,11 @@ func (m *Manager) retrySettingsForContext(ctx context.Context) (int, int, time.D
 	return m.retrySettings()
 }
 
-type poolMemberRule struct{ priority, weight int }
+type poolMemberRule struct {
+	tierID   string
+	priority int
+	weight   int
+}
 type compiledPoolPolicy struct {
 	policy   config.PoolPolicy
 	members  map[string]poolMemberRule
@@ -400,7 +404,7 @@ func compilePoolPolicy(policy config.PoolPolicy) *compiledPoolPolicy {
 	c.weighted = algorithm == "weighted-round-robin"
 	for _, tier := range policy.Tiers {
 		for _, member := range tier.Members {
-			c.members[member.CredentialRef] = poolMemberRule{tier.Priority, member.Weight}
+			c.members[member.CredentialRef] = poolMemberRule{tierID: tier.ID, priority: tier.Priority, weight: member.Weight}
 		}
 	}
 	return c
@@ -413,7 +417,7 @@ func (c *compiledPoolPolicy) rule(a *Auth) (poolMemberRule, bool) {
 	}
 	rule, found := c.members[PoolCredentialRef(a)]
 	if !found {
-		rule = poolMemberRule{-1000001, 1}
+		rule = poolMemberRule{tierID: "unlisted", priority: -1000001, weight: 1}
 		found = c.policy.UnlistedMembers == "fallback"
 	}
 	allowed := found && (!c.weighted || rule.weight > 0)
@@ -508,33 +512,77 @@ func (m *Manager) pickScheduledPool(ctx context.Context, providers []string, mod
 		providerSet[canonicalSchedulingProvider(p)] = true
 	}
 	pinned := pinnedAuthIDFromMetadata(opts.Metadata)
-	collectAll := func() []*Auth {
+	const maxDecisionCandidates = 24
+	const maxDetailedPoolSize = 256
+	type poolCollectSnapshot struct {
+		totalMembers     int
+		inFlight         map[string]int
+		excludedSummary  map[string]int
+		preExcluded      []PoolDecisionCandidate
+		preExcludedTrunc bool
+	}
+	addExcluded := func(snap *poolCollectSnapshot, status string, a *Auth, inFlight int) {
+		if snap.excludedSummary == nil {
+			snap.excludedSummary = make(map[string]int)
+		}
+		snap.excludedSummary[status]++
+		if snap.totalMembers <= maxDetailedPoolSize && len(snap.preExcluded) < maxDecisionCandidates {
+			snap.preExcluded = append(snap.preExcluded, PoolDecisionCandidate{
+				Ref:      PoolCredentialRef(a),
+				Status:   status,
+				InFlight: inFlight,
+			})
+		} else {
+			snap.preExcludedTrunc = true
+		}
+	}
+	collectAll := func() ([]*Auth, poolCollectSnapshot) {
 		out := []*Auth{}
+		var snap poolCollectSnapshot
 		m.mu.RLock()
 		for _, a := range m.auths {
-			if a == nil || a.Disabled || a.AccountPoolID() != scope.ID || !eligible.allows(a) {
+			if a == nil || a.AccountPoolID() != scope.ID {
+				continue
+			}
+			snap.totalMembers++
+			inFlight := m.poolActive[a.ID]
+			if a.Disabled {
+				addExcluded(&snap, "disabled", a, inFlight)
+				continue
+			}
+			if !eligible.allows(a) {
+				addExcluded(&snap, "unavailable", a, inFlight)
 				continue
 			}
 			provider := canonicalSchedulingProvider(executorKeyFromAuth(a))
 			if !providerSet[provider] {
+				addExcluded(&snap, "model_unsupported", a, inFlight)
 				continue
 			}
 			if _, ok := m.executorLocked(provider); !ok {
+				addExcluded(&snap, "executor_unavailable", a, inFlight)
 				continue
 			}
 			if pinned != "" && pinned != a.ID {
 				continue
 			}
 			if model != "" && !m.authRegistersRouteModel(registry.GetGlobalRegistry(), a, model) {
+				addExcluded(&snap, "model_unsupported", a, inFlight)
 				continue
+			}
+			if inFlight > 0 {
+				if snap.inFlight == nil {
+					snap.inFlight = make(map[string]int)
+				}
+				snap.inFlight[a.ID] = inFlight
 			}
 			out = append(out, a.Clone())
 		}
 		m.mu.RUnlock()
-		return out
+		return out, snap
 	}
 
-	apply := func(all []*Auth, now time.Time, compiled *compiledPoolPolicy, selector Selector, options executor.Options, shadow bool, excludeSaturated map[string]struct{}) (*Auth, []*Auth, error) {
+	apply := func(all []*Auth, now time.Time, compiled *compiledPoolPolicy, selector Selector, options executor.Options, shadow bool, excludeSaturated map[string]struct{}, trace *sessionAffinityTrace) (*Auth, []*Auth, error) {
 		var planExcluded planExcludedIDs
 		candidates := make([]*Auth, 0, len(all))
 		for _, a := range all {
@@ -585,6 +633,9 @@ func (m *Manager) pickScheduledPool(ctx context.Context, providers []string, mod
 		}
 		pickCtx := selectorContextForAvailableAuths(planExcluded.withContext(ctx), selector, model)
 		pickCtx = withSessionAffinityTransientAuthIDs(pickCtx, transient)
+		if !shadow && trace != nil {
+			pickCtx = withSessionAffinityTrace(pickCtx, trace)
+		}
 		if !shadow && hasAccountSwitchCallback(options.Metadata) {
 			pickCtx = withBoundAuthReasonLookup(pickCtx, m.boundAuthSwitchReasonLookup(ctx, model, tried, now))
 		}
@@ -605,23 +656,26 @@ func (m *Manager) pickScheduledPool(ctx context.Context, providers []string, mod
 	delete(shadowOpts.Metadata, executor.AccountSwitchCallbackMetadataKey)
 
 	var (
-		all          []*Auth
-		now          time.Time
-		picked       *Auth
-		available    []*Auth
-		errPick      error
-		rpmSaturated map[string]struct{}
+		all           []*Auth
+		collectSnap   poolCollectSnapshot
+		now           time.Time
+		picked        *Auth
+		available     []*Auth
+		errPick       error
+		rpmSaturated  map[string]struct{}
+		affinityTrace sessionAffinityTrace
+		rpmWaitMs     int64
 	)
 
 	rpmLimiter := state.runtime.rpm
 	if rpmLimiter == nil || !rpmLimiter.enabled() {
-		all = collectAll()
+		all, collectSnap = collectAll()
 		now = time.Now()
-		picked, available, errPick = apply(all, now, state.compiled, state.selector, opts, false, nil)
+		picked, available, errPick = apply(all, now, state.compiled, state.selector, opts, false, nil, &affinityTrace)
 	} else {
 		waitDeadline := rpmLimiter.now().Add(state.policy.RateLimit.EffectiveMaxWait())
 		for {
-			all = collectAll()
+			all, collectSnap = collectAll()
 			now = time.Now()
 			rpmNow := rpmLimiter.now()
 			var planExcluded planExcludedIDs
@@ -652,7 +706,7 @@ func (m *Manager) pickScheduledPool(ctx context.Context, providers []string, mod
 					picked, available, errPick = nil, allHealthy, errAvailable
 					break
 				}
-				picked, available, errPick = apply(all, now, state.compiled, state.selector, opts, false, nil)
+				picked, available, errPick = apply(all, now, state.compiled, state.selector, opts, false, nil, &affinityTrace)
 				break
 			}
 			var rpmReady []*Auth
@@ -677,6 +731,7 @@ func (m *Manager) pickScheduledPool(ctx context.Context, providers []string, mod
 				}
 				pickCtx := selectorContextForAvailableAuths(planExcluded.withContext(ctx), state.selector, model)
 				pickCtx = withSessionAffinityTransientAuthIDs(pickCtx, mergeTransientAuthIDs(state.selector, transient, rpmSaturated))
+				pickCtx = withSessionAffinityTrace(pickCtx, &affinityTrace)
 				if hasAccountSwitchCallback(opts.Metadata) {
 					pickCtx = withBoundAuthReasonLookup(pickCtx, m.boundAuthSwitchReasonLookup(ctx, model, tried, now))
 				}
@@ -703,10 +758,19 @@ func (m *Manager) pickScheduledPool(ctx context.Context, providers []string, mod
 			if strictBoundWaitID != "" {
 				eligibleWaitIDs = []string{strictBoundWaitID}
 			}
+			waitStarted := rpmLimiter.now()
 			grantedID, res, errWait := rpmLimiter.wait(ctx, eligibleWaitIDs, waitDeadline)
 			if errWait != nil {
 				picked, available, errPick = nil, allHealthy, errWait
 				break
+			}
+			if elapsed := rpmLimiter.now().Sub(waitStarted); elapsed > 0 {
+				rpmWaitMs += elapsed.Milliseconds()
+				if rpmWaitMs == 0 {
+					rpmWaitMs = 1
+				}
+			} else {
+				rpmWaitMs = max(rpmWaitMs, 1)
 			}
 			if grantedID == "" {
 				continue
@@ -737,6 +801,7 @@ func (m *Manager) pickScheduledPool(ctx context.Context, providers []string, mod
 			}
 			pickCtx := selectorContextForAvailableAuths(planExcluded.withContext(ctx), state.selector, model)
 			pickCtx = withSessionAffinityTransientAuthIDs(pickCtx, mergeTransientAuthIDs(state.selector, transient, rpmSaturated))
+			pickCtx = withSessionAffinityTrace(pickCtx, &affinityTrace)
 			if hasAccountSwitchCallback(opts.Metadata) {
 				pickCtx = withBoundAuthReasonLookup(pickCtx, m.boundAuthSwitchReasonLookup(ctx, model, tried, now))
 			}
@@ -752,7 +817,7 @@ func (m *Manager) pickScheduledPool(ctx context.Context, providers []string, mod
 				break
 			}
 			state.setPendingRPM(res)
-			all = collectAll()
+			all, collectSnap = collectAll()
 			picked, available, errPick = selected, []*Auth{granted}, nil
 			break
 		}
@@ -775,7 +840,7 @@ func (m *Manager) pickScheduledPool(ctx context.Context, providers []string, mod
 		}
 	}
 	if state.runtime.config.Experiment.Mode == "shadow" && state.runtime.candidate != nil && errPick == nil {
-		shadow, shadowAvailable, errShadow := apply(all, now, state.runtime.candidatePolicy, state.runtime.candidate, shadowOpts, true, rpmSaturated)
+		shadow, shadowAvailable, errShadow := apply(all, now, state.runtime.candidatePolicy, state.runtime.candidate, shadowOpts, true, rpmSaturated, nil)
 		if shadow != nil {
 			decision.Shadow = PoolCredentialRef(shadow)
 		}
@@ -788,13 +853,38 @@ func (m *Manager) pickScheduledPool(ctx context.Context, providers []string, mod
 			}
 		}
 	}
+	quotaIncomplete := false
 	if errPick == nil && state.policy.Selection.Algorithm == "quota-aware" {
 		_, complete := poolQuotaCandidates(highestPriorityAuths(available), state.policy.Selection, now)
 		if !complete {
+			quotaIncomplete = true
 			decision.Reason = "quota_data_incomplete"
 			decision.Comparable = false
 		}
 	}
+	decision.Detail = m.buildPoolDecisionDetail(
+		ctx,
+		state,
+		model,
+		opts.Headers,
+		now,
+		all,
+		available,
+		picked,
+		errPick,
+		tried,
+		rpmSaturated,
+		rpmWaitMs,
+		affinityTrace,
+		quotaIncomplete,
+		collectSnap.totalMembers,
+		collectSnap.inFlight,
+		collectSnap.excludedSummary,
+		collectSnap.preExcluded,
+		collectSnap.preExcludedTrunc,
+		maxDecisionCandidates,
+		maxDetailedPoolSize,
+	)
 	state.runtime.stats.recordDecision(decision)
 	if state.runtime.config.Experiment.Mode == "shadow" {
 		state.runtime.experimentStats[0].recordDecision(decision)
@@ -822,6 +912,283 @@ func (m *Manager) pickScheduledPool(ctx context.Context, providers []string, mod
 		return nil, nil, "", &poolError{"pool_adapter_unsupported", http.StatusNotImplemented}
 	}
 	return picked, target, provider, nil
+}
+
+func decisionStatusRank(status string) int {
+	switch status {
+	case "selected":
+		return 0
+	case "runner_up":
+		return 1
+	case "rpm_limited":
+		return 2
+	case "cooldown":
+		return 3
+	case "unavailable":
+		return 4
+	case "already_tried":
+		return 5
+	case "lower_tier":
+		return 6
+	case "plan_excluded":
+		return 7
+	case "not_in_policy":
+		return 8
+	case "model_unsupported":
+		return 9
+	case "executor_unavailable":
+		return 10
+	case "disabled":
+		return 11
+	default:
+		return 12
+	}
+}
+
+func (m *Manager) buildPoolDecisionDetail(
+	ctx context.Context,
+	state *poolRequestState,
+	model string,
+	headers http.Header,
+	now time.Time,
+	all []*Auth,
+	available []*Auth,
+	picked *Auth,
+	errPick error,
+	tried map[string]struct{},
+	rpmSaturated map[string]struct{},
+	rpmWaitMs int64,
+	affinityTrace sessionAffinityTrace,
+	quotaIncomplete bool,
+	totalMembers int,
+	inFlight map[string]int,
+	preSummary map[string]int,
+	preExcluded []PoolDecisionCandidate,
+	preTrunc bool,
+	maxCandidates int,
+	maxDetailedPoolSize int,
+) *PoolDecisionDetail {
+	policy := state.policy
+	alg := policy.Selection.Algorithm
+	effAlg := alg
+	if alg == "quota-aware" && quotaIncomplete && policy.Selection.FallbackAlgorithm != "" {
+		effAlg = policy.Selection.FallbackAlgorithm
+	}
+	rpmLimit := 0
+	rpmLimiter := state.runtime.rpm
+	rpmEnabled := rpmLimiter != nil && rpmLimiter.enabled()
+	var rpmNow time.Time
+	if rpmEnabled {
+		rpmLimit = policy.RateLimit.PerAccountRPM
+		rpmNow = rpmLimiter.now()
+	}
+	rpmForAuth := func(authID string, isPicked bool) int {
+		if rpmEnabled {
+			return rpmLimiter.usedForAuth(authID, rpmNow)
+		}
+		used := m.accountRPM.usedForAuth(authID, now)
+		if isPicked {
+			return used + 1
+		}
+		return used
+	}
+
+	affinityState := "disabled"
+	if policy.Affinity.Enabled {
+		if affinityTrace.outcome != "" {
+			affinityState = affinityTrace.outcome
+		} else {
+			affinityState = "no_session"
+		}
+	}
+
+	boundRef := ""
+	if affinityTrace.boundAuthID != "" {
+		for _, a := range all {
+			if a != nil && a.ID == affinityTrace.boundAuthID {
+				boundRef = PoolCredentialRef(a)
+				break
+			}
+		}
+		if boundRef == "" {
+			if b, ok := m.GetByID(affinityTrace.boundAuthID); ok && b != nil {
+				boundRef = PoolCredentialRef(b)
+			}
+		}
+	}
+
+	availableSet := make(map[string]struct{}, len(available))
+	for _, a := range available {
+		if a != nil {
+			availableSet[a.ID] = struct{}{}
+		}
+	}
+	topAvailable := highestPriorityAuths(available)
+	topSet := make(map[string]struct{}, len(topAvailable))
+	for _, a := range topAvailable {
+		if a != nil {
+			topSet[a.ID] = struct{}{}
+		}
+	}
+
+	detail := &PoolDecisionDetail{
+		Algorithm:          alg,
+		EffectiveAlgorithm: effAlg,
+		Affinity:           affinityState,
+		BoundRef:           boundRef,
+		RPMLimit:           rpmLimit,
+		QueuedMs:           rpmWaitMs,
+		TriedCount:         len(tried),
+		TotalMembers:       totalMembers,
+		EligibleInTier:     len(topAvailable),
+		ExcludedSummary:    preSummary,
+	}
+
+	if picked != nil {
+		if rule, allowed := state.compiled.rule(picked); allowed {
+			detail.TierID = rule.tierID
+			detail.Priority = rule.priority
+			detail.Weight = rule.weight
+		}
+		detail.RPMUsed = rpmForAuth(picked.ID, true)
+		detail.InFlight = inFlight[picked.ID]
+	}
+
+	switch {
+	case errPick != nil || picked == nil:
+		detail.SelectionMode = "rejected"
+	case rpmWaitMs > 0:
+		detail.SelectionMode = "rpm_queue_granted"
+	case affinityTrace.outcome == "hit" || affinityTrace.outcome == "hit_parent" || affinityTrace.outcome == "lcp_hit":
+		detail.SelectionMode = "affinity_hit"
+	case affinityTrace.outcome == "spillover":
+		detail.SelectionMode = "affinity_spillover"
+	case affinityTrace.outcome == "rebind":
+		detail.SelectionMode = "affinity_rebind"
+	case len(tried) > 0:
+		detail.SelectionMode = "retry_failover"
+	case len(rpmSaturated) > 0:
+		detail.SelectionMode = "rpm_spillover"
+	case alg == "quota-aware":
+		if quotaIncomplete {
+			detail.SelectionMode = "quota_fallback"
+		} else {
+			detail.SelectionMode = "quota_best"
+		}
+	case len(topAvailable) <= 1:
+		detail.SelectionMode = "only_candidate"
+	default:
+		detail.SelectionMode = "policy_algorithm"
+	}
+
+	addSummary := func(status string) {
+		if detail.ExcludedSummary == nil {
+			detail.ExcludedSummary = make(map[string]int)
+		}
+		detail.ExcludedSummary[status]++
+	}
+
+	includeList := totalMembers <= maxDetailedPoolSize
+	var candidates []PoolDecisionCandidate
+	if includeList {
+		candidates = make([]PoolDecisionCandidate, 0, min(len(all)+len(preExcluded), maxCandidates))
+	} else {
+		detail.CandidatesTruncated = totalMembers > 0
+	}
+
+	for _, a := range all {
+		if a == nil {
+			continue
+		}
+		rule, allowed := state.compiled.rule(a)
+		isPicked := picked != nil && a.ID == picked.ID
+		status := ""
+		cooldownSec := 0
+		switch {
+		case isPicked:
+			status = "selected"
+		case !allowed:
+			status = "not_in_policy"
+		case !m.ClaudePlanAllowsModel(a, model):
+			status = "plan_excluded"
+		case tried != nil && func() bool { _, ok := tried[a.ID]; return ok }():
+			status = "already_tried"
+		case rpmSaturated != nil && func() bool { _, ok := rpmSaturated[a.ID]; return ok }():
+			status = "rpm_limited"
+		default:
+			if _, inTop := topSet[a.ID]; inTop {
+				status = "runner_up"
+			} else if _, inAvail := availableSet[a.ID]; inAvail {
+				status = "lower_tier"
+			} else {
+				checkModel := m.selectionModelForAuth(a, model)
+				if blocked, reason, next := isAuthBlockedForModelForRequest(ctx, a, checkModel, now, headers); blocked {
+					if reason == blockReasonCooldown && next.After(now) {
+						status = "cooldown"
+						cooldownSec = int(math.Ceil(next.Sub(now).Seconds()))
+						if cooldownSec < 1 {
+							cooldownSec = 1
+						}
+					} else {
+						status = "unavailable"
+					}
+				} else if picked != nil && rule.priority < detail.Priority {
+					status = "lower_tier"
+				} else {
+					status = "unavailable"
+				}
+			}
+		}
+		if status != "selected" {
+			addSummary(status)
+		}
+		if includeList {
+			tierID := ""
+			prio := 0
+			weight := 0
+			if allowed {
+				tierID = rule.tierID
+				prio = rule.priority
+				weight = rule.weight
+			}
+			candidates = append(candidates, PoolDecisionCandidate{
+				Ref:             PoolCredentialRef(a),
+				Status:          status,
+				TierID:          tierID,
+				Priority:        prio,
+				Weight:          weight,
+				RPMUsed:         rpmForAuth(a.ID, isPicked),
+				RPMLimit:        rpmLimit,
+				InFlight:        inFlight[a.ID],
+				CooldownSeconds: cooldownSec,
+			})
+		}
+	}
+
+	if includeList {
+		for _, item := range preExcluded {
+			item.RPMLimit = rpmLimit
+			candidates = append(candidates, item)
+		}
+		sort.Slice(candidates, func(i, j int) bool {
+			ri, rj := decisionStatusRank(candidates[i].Status), decisionStatusRank(candidates[j].Status)
+			if ri != rj {
+				return ri < rj
+			}
+			if candidates[i].Priority != candidates[j].Priority {
+				return candidates[i].Priority > candidates[j].Priority
+			}
+			return candidates[i].Ref < candidates[j].Ref
+		})
+		if len(candidates) > maxCandidates {
+			candidates = candidates[:maxCandidates]
+			detail.CandidatesTruncated = true
+		} else if preTrunc {
+			detail.CandidatesTruncated = true
+		}
+		detail.Candidates = candidates
+	}
+	return detail
 }
 
 func samePoolCandidateIDs(a, b []*Auth) bool {
