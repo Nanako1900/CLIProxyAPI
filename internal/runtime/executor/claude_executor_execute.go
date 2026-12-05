@@ -221,7 +221,7 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		}
 	}
 	helps.NormalizeClaudeToolPropertyNamesDoc(doc)
-	sanitizeClaudeMessagesForClaudeUpstreamWithDebugDoc(ctx, doc, baseModel, helps.APIKeyModelIsCompat(req))
+	sanitizeClaudeMessagesForClaudeUpstreamWithDebugDoc(ctx, doc, claudeMessagesSanitizeTargetModel(baseModel, upstreamModel), helps.APIKeyModelIsCompat(req))
 	if fp.ApplyCLIIdentity {
 		err = applyClaudeCLIIdentityDoc(doc, auth, apiKey, url, claudeSessionID, fp.SynthesizeIdentity)
 		if err != nil {
@@ -254,7 +254,7 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	touchedPayloadPaths := helps.ApplyPayloadConfigWithTrackedPathsDoc(
 		e.cfg, baseModel, to.String(), from.String(), "", doc, stripTranslatedDefaultMaxTokens(from, originalPayload, originalTranslated),
 		helps.PayloadRequestedModel(opts, req.Model), helps.PayloadRequestPath(opts), opts.Headers,
-		"diagnostics", "betas",
+		"diagnostics", "betas", "tool_choice",
 	)
 	if touchedPayloadPaths["diagnostics"] {
 		diagnosticsState = claudeDiagnosticsRequestState{}
@@ -271,11 +271,18 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		}
 	}
 	// Read-only validation must observe the final configured model and messages.
-	if errMidSystem := validateClaudeMidSystemMessageModel(bodyForUpstream, confirmedClaudeCode, isAnthropicUpstreamBase(baseURL)); errMidSystem != nil {
+	firstPartyAnthropic := isAnthropicUpstreamBase(baseURL)
+	preflightCacheScope := claudePreflightCacheScope(auth)
+	if errMidSystem := validateClaudeMidSystemMessageModel(bodyForUpstream, confirmedClaudeCode, firstPartyAnthropic); errMidSystem != nil {
 		return resp, errMidSystem
 	}
-	if errSystemMsg := validateClaudeSystemMessages(bodyForUpstream); errSystemMsg != nil {
-		return resp, errSystemMsg
+	if errPreflight := helps.ValidateClaudeUpstreamRequest(bodyForUpstream, helps.ClaudePreflightOptions{
+		FirstPartyAnthropic:      firstPartyAnthropic,
+		NativeClaudeSource:       from == to,
+		PayloadTouchedToolChoice: touchedPayloadPaths["tool_choice"],
+		CacheScope:               preflightCacheScope,
+	}); errPreflight != nil {
+		return resp, errPreflight
 	}
 	reporter.SetTranslatedReasoningEffort(bodyForUpstream, to.String())
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyForUpstream))
@@ -349,6 +356,7 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 			}
 		}
 		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), b))
+		helps.RecordClaudeUpstreamInvalidThinkingSignature(bodyForUpstream, httpResp.StatusCode, b, firstPartyAnthropic, preflightCacheScope)
 		if errClose := errBody.Close(); errClose != nil {
 			log.Errorf("response body close error: %v", errClose)
 		}
@@ -393,11 +401,13 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		var upstreamMessageID string
 		var upstreamStreamErr error
 		upstreamCompleted := false
+		sigObserver := helps.NewClaudeThinkingSignatureStreamObserver(firstPartyAnthropic)
 		for i, line := range lines {
 			eventBuf.Write(line)
 			eventBuf.WriteByte('\n')
 			if len(bytes.TrimSpace(line)) == 0 {
 				observeClaudeSSEEvent(eventBuf.Bytes(), &upstreamMessageID, &upstreamCompleted, &upstreamStreamErr)
+				sigObserver.ObserveSSEEvent(eventBuf.Bytes())
 				streamUsage.ObserveClaudeSSEEvent(eventBuf.Bytes())
 				eventBuf.Reset()
 			}
@@ -414,6 +424,7 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		}
 		if eventBuf.Len() > 0 {
 			observeClaudeSSEEvent(eventBuf.Bytes(), &upstreamMessageID, &upstreamCompleted, &upstreamStreamErr)
+			sigObserver.ObserveSSEEvent(eventBuf.Bytes())
 			streamUsage.ObserveClaudeSSEEvent(eventBuf.Bytes())
 			eventBuf.Reset()
 		}
@@ -443,6 +454,7 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 			reporter.PublishFailureWithDetail(ctx, helps.ParseClaudeUsage(data), errRefusal)
 			return resp, errRefusal
 		}
+		helps.RecordClaudeThinkingSignatureResponse(data, firstPartyAnthropic)
 	}
 	advisorState.RecordAccepted()
 	if upstreamStream {

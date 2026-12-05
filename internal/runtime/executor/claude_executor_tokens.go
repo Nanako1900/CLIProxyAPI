@@ -71,7 +71,7 @@ func (e *ClaudeExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Aut
 		rebuildMidSystemMessagesToTopLevelDoc(doc)
 	}
 	helps.NormalizeClaudeToolPropertyNamesDoc(doc)
-	sanitizeClaudeMessagesForClaudeUpstreamWithDebugDoc(ctx, doc, baseModel, helps.APIKeyModelIsCompat(req))
+	sanitizeClaudeMessagesForClaudeUpstreamWithDebugDoc(ctx, doc, claudeMessagesSanitizeTargetModel(baseModel, upstreamModel), helps.APIKeyModelIsCompat(req))
 	applyClaudePreservedThinkingBindingDoc(doc)
 	stripPromptCacheOptionsDoc(doc)
 	finalize := helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslatedForPayload, req, opts)
@@ -232,7 +232,7 @@ func (e *ClaudeExecutor) countTokensUpstream(ctx context.Context, auth *cliproxy
 		prepareClaudeOAuthToolNamesForUpstreamDoc(doc, mcpAliases)
 	}
 	helps.NormalizeClaudeToolPropertyNamesDoc(doc)
-	sanitizeClaudeMessagesForClaudeUpstreamWithDebugDoc(ctx, doc, baseModel, helps.APIKeyModelIsCompat(req))
+	sanitizeClaudeMessagesForClaudeUpstreamWithDebugDoc(ctx, doc, claudeMessagesSanitizeTargetModel(baseModel, upstreamModel), helps.APIKeyModelIsCompat(req))
 	applyClaudePreservedThinkingBindingDoc(doc)
 	// Two different reasons converge on the same deletions, and they must stay
 	// separable.
@@ -269,11 +269,17 @@ func (e *ClaudeExecutor) countTokensUpstream(ctx context.Context, auth *cliproxy
 	// Claude Code 2.1.220's beta.messages.countTokens() always appends this beta.
 	extraBetas = append(extraBetas, claudeTokenCountingBeta)
 	body = doc.Bytes()
+	preflightCacheScope := claudePreflightCacheScope(auth)
 	if errMidSystem := validateClaudeMidSystemMessageModel(body, confirmedClaudeCode, directAnthropic); errMidSystem != nil {
 		return cliproxyexecutor.Response{}, errMidSystem
 	}
-	if errSystemMsg := validateClaudeSystemMessages(body); errSystemMsg != nil {
-		return cliproxyexecutor.Response{}, errSystemMsg
+	if errPreflight := helps.ValidateClaudeUpstreamRequest(body, helps.ClaudePreflightOptions{
+		FirstPartyAnthropic: directAnthropic,
+		CountTokens:         true,
+		NativeClaudeSource:  from == to,
+		CacheScope:          preflightCacheScope,
+	}); errPreflight != nil {
+		return cliproxyexecutor.Response{}, errPreflight
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
@@ -331,6 +337,7 @@ func (e *ClaudeExecutor) countTokensUpstream(ctx context.Context, auth *cliproxy
 		if errClose := errBody.Close(); errClose != nil {
 			log.Errorf("response body close error: %v", errClose)
 		}
+		helps.RecordClaudeUpstreamInvalidThinkingSignature(body, resp.StatusCode, b, directAnthropic, preflightCacheScope)
 		return cliproxyexecutor.Response{}, classifyClaudeUpstreamErrorWithCooling(resp.StatusCode, resp.Header, b, e.modelLevelCooling())
 	}
 	decodedBody, err := decodeResponseBody(resp.Body, claudeResponseContentEncoding(resp.Header))
