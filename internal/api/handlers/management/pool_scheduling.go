@@ -3,12 +3,15 @@ package management
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -29,7 +32,7 @@ func (h *Handler) PoolSchedulingWorkspace(c *gin.Context) {
 	defer h.poolMutationMu.Unlock()
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	_, p, _, err := h.readPoolConfig(c.Param("id"))
+	diskCfg, p, _, err := h.readPoolConfig(c.Param("id"))
 	if err != nil {
 		poolSchedulingReadError(c, err)
 		return
@@ -40,6 +43,9 @@ func (h *Handler) PoolSchedulingWorkspace(c *gin.Context) {
 	}
 	view, _ := h.authManager.PoolSchedulingView(p.ID)
 	view.ID, view.Name, view.Enabled, view.Legacy = p.ID, p.Name, p.IsEnabled(), p.Scheduling == nil
+	if diskCfg != nil && !diskCfg.AccountPools.Enabled {
+		view.IsolationEnabled = false
+	}
 	view.Scheduling = p.Scheduling
 	view.StorageWritable = true
 	if _, remote := h.tokenStore.(interface{ PersistConfig(context.Context) error }); remote {
@@ -69,22 +75,35 @@ func poolSchedulingReadError(c *gin.Context, err error) {
 	}
 }
 
+func safePoolPersistMessage(err error) string {
+	switch {
+	case errors.Is(err, syscall.EXDEV), errors.Is(err, syscall.EBUSY):
+		return "atomic config replacement failed; mount the config directory instead of a single config.yaml file"
+	case errors.Is(err, os.ErrPermission), errors.Is(err, syscall.EROFS):
+		return "config directory is not writable by the CPA process"
+	case errors.Is(err, syscall.ENOSPC):
+		return "no space left on the config filesystem"
+	default:
+		return "failed to atomically replace config file"
+	}
+}
+
 func readPoolWrite(c *gin.Context, target any) bool {
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1024*1024)
 	body, err := io.ReadAll(c.Request.Body)
 	if err != nil {
-		c.JSON(400, gin.H{"error": "invalid_policy"})
+		c.JSON(400, gin.H{"error": "invalid_policy", "message": "failed to read request body"})
 		return false
 	}
 	decoder := yaml.NewDecoder(bytes.NewReader(body))
 	decoder.KnownFields(true)
 	if err = decoder.Decode(target); err != nil {
-		c.JSON(422, gin.H{"error": "invalid_policy"})
+		c.JSON(422, gin.H{"error": "invalid_policy", "message": "invalid field type or unknown field in policy payload"})
 		return false
 	}
 	var trailing any
 	if err = decoder.Decode(&trailing); err != io.EOF {
-		c.JSON(422, gin.H{"error": "invalid_policy"})
+		c.JSON(422, gin.H{"error": "invalid_policy", "message": "unexpected trailing data in request payload"})
 		return false
 	}
 	return true
@@ -96,11 +115,11 @@ func (h *Handler) ValidatePoolScheduling(c *gin.Context) {
 		return
 	}
 	if h.authManager == nil || req.Policy == nil {
-		c.JSON(422, gin.H{"error": "invalid_policy"})
+		c.JSON(422, gin.H{"error": "invalid_policy", "message": "policy payload is required"})
 		return
 	}
 	if err := h.authManager.ValidatePoolPolicy(c.Param("id"), *req.Policy); err != nil {
-		c.JSON(422, gin.H{"error": "invalid_policy"})
+		c.JSON(422, gin.H{"error": "invalid_policy", "message": err.Error()})
 		return
 	}
 	c.Header("Cache-Control", "no-store")
@@ -121,7 +140,7 @@ func (h *Handler) ExplainPoolScheduling(c *gin.Context) {
 		return
 	}
 	if req.Model == "" || len(req.Model) > 256 {
-		c.JSON(422, gin.H{"error": "invalid_model"})
+		c.JSON(422, gin.H{"error": "invalid_model", "message": "model name is required"})
 		return
 	}
 	switch req.Protocol {
@@ -132,7 +151,7 @@ func (h *Handler) ExplainPoolScheduling(c *gin.Context) {
 	}
 	result, err := h.authManager.ExplainPool(c.Param("id"), req.Model, req.Policy)
 	if err != nil {
-		c.JSON(422, gin.H{"error": "invalid_policy"})
+		c.JSON(422, gin.H{"error": "invalid_policy", "message": err.Error()})
 		return
 	}
 	c.Header("Cache-Control", "no-store")
@@ -233,19 +252,29 @@ func (h *Handler) mutatePoolScheduling(c *gin.Context, kind string) {
 	switch kind {
 	case "policy":
 		if req.Policy == nil {
-			c.JSON(422, gin.H{"error": "invalid_policy"})
+			c.JSON(422, gin.H{"error": "invalid_policy", "message": "policy payload is required"})
 			return
 		}
-		if req.Policy.Selection.Algorithm == "quota-aware" && (p.Scheduling == nil || !reflect.DeepEqual(p.Scheduling.ActivePolicy, *req.Policy)) {
-			c.JSON(409, gin.H{"error": "experiment_not_ready"})
-			return
+		if req.Policy.Selection.Algorithm == "quota-aware" {
+			alreadyQuota := p.Scheduling != nil && p.Scheduling.ActivePolicy.Selection.Algorithm == "quota-aware"
+			if !alreadyQuota {
+				c.JSON(409, gin.H{
+					"error":   "quota_requires_experiment",
+					"message": "quota-aware scheduling must first be evaluated in Policy Experiments (shadow and canary) before promotion",
+				})
+				return
+			}
+			if !h.authManager.PoolQuotaPolicyReady(p.ID, *req.Policy) {
+				c.JSON(409, gin.H{"error": "quota_evidence_insufficient"})
+				return
+			}
 		}
 		next.ActivePolicy = *req.Policy
 		next.PolicyRevision = next.Revision
 		next.Experiment = config.PoolExperiment{Mode: "off"}
 	case "experiment":
 		if p.Scheduling == nil || req.Experiment == nil {
-			c.JSON(422, gin.H{"error": "invalid_experiment"})
+			c.JSON(422, gin.H{"error": "invalid_experiment", "message": "enable independent scheduling before running experiments"})
 			return
 		}
 		next.Experiment = *req.Experiment
@@ -260,7 +289,18 @@ func (h *Handler) mutatePoolScheduling(c *gin.Context, kind string) {
 			}
 			view, _ := h.authManager.PoolSchedulingView(p.ID)
 			if view.EffectiveRevision != p.Scheduling.Revision || !poolCanaryEvidenceReady(previous, next.Experiment, view) {
-				c.JSON(409, gin.H{"error": "experiment_evidence_insufficient"})
+				reqSamples, reqWindow := previous.EvidenceRequirements()
+				metrics := view.ExperimentMetrics[0]
+				got := metrics.Comparable
+				if previous.Mode == "canary" {
+					metrics = view.ExperimentMetrics[2]
+					got = metrics.Attempts
+				}
+				elapsed := metrics.WindowEnd.Sub(metrics.WindowStart).Truncate(time.Second)
+				c.JSON(409, gin.H{
+					"error":   "experiment_evidence_insufficient",
+					"message": fmt.Sprintf("collected %d/%d samples over %s/%s", got, reqSamples, elapsed, reqWindow),
+				})
 				return
 			}
 		}
@@ -279,7 +319,11 @@ func (h *Handler) mutatePoolScheduling(c *gin.Context, kind string) {
 		samples, window := next.Experiment.EvidenceRequirements()
 		evidence := view.ExperimentMetrics[2]
 		if view.EffectiveRevision != p.Scheduling.Revision || evidence.Attempts < samples || evidence.WindowEnd.Sub(evidence.WindowStart) < window {
-			c.JSON(409, gin.H{"error": "experiment_evidence_insufficient"})
+			elapsed := evidence.WindowEnd.Sub(evidence.WindowStart).Truncate(time.Second)
+			c.JSON(409, gin.H{
+				"error":   "experiment_evidence_insufficient",
+				"message": fmt.Sprintf("collected %d/%d candidate attempts over %s/%s", evidence.Attempts, samples, elapsed, window),
+			})
 			return
 		}
 		next.ActivePolicy = *next.Experiment.CandidatePolicy
@@ -301,16 +345,22 @@ func (h *Handler) mutatePoolScheduling(c *gin.Context, kind string) {
 		next.PolicyRevision = next.Revision
 		next.Experiment = config.PoolExperiment{Mode: "off"}
 	}
-	if next.Validate() != nil || h.authManager.ValidatePoolPolicy(p.ID, next.ActivePolicy) != nil {
-		c.JSON(422, gin.H{"error": "invalid_policy"})
+	if errVal := next.Validate(); errVal != nil {
+		c.JSON(422, gin.H{"error": "invalid_policy", "message": errVal.Error()})
 		return
 	}
-	if next.Experiment.CandidatePolicy != nil && h.authManager.ValidatePoolPolicy(p.ID, *next.Experiment.CandidatePolicy) != nil {
-		c.JSON(422, gin.H{"error": "invalid_candidate_policy"})
+	if errVal := h.authManager.ValidatePoolPolicy(p.ID, next.ActivePolicy); errVal != nil {
+		c.JSON(422, gin.H{"error": "invalid_policy", "message": errVal.Error()})
 		return
+	}
+	if next.Experiment.CandidatePolicy != nil {
+		if errVal := h.authManager.ValidatePoolPolicy(p.ID, *next.Experiment.CandidatePolicy); errVal != nil {
+			c.JSON(422, gin.H{"error": "invalid_candidate_policy", "message": errVal.Error()})
+			return
+		}
 	}
 	if next.Experiment.Mode != "off" && (next.Experiment.CandidatePolicy.Admission != next.ActivePolicy.Admission || next.Experiment.CandidatePolicy.RateLimit != next.ActivePolicy.RateLimit) {
-		c.JSON(422, gin.H{"error": "experiment_admission_mismatch"})
+		c.JSON(422, gin.H{"error": "experiment_admission_mismatch", "message": "candidate admission and RPM rate-limit settings must match the active policy during an experiment"})
 		return
 	}
 	if next.Experiment.Mode == "canary" && !h.authManager.PoolQuotaPolicyReady(p.ID, *next.Experiment.CandidatePolicy) {
@@ -324,12 +374,12 @@ func (h *Handler) mutatePoolScheduling(c *gin.Context, kind string) {
 	}
 	data, updated, errBuild := poolConfigBytes(raw, p.ID, next)
 	if errBuild != nil {
-		c.JSON(422, gin.H{"error": "invalid_policy"})
+		c.JSON(422, gin.H{"error": "invalid_policy", "message": "failed to build updated pool configuration"})
 		return
 	}
 	op := poolSchedulingOperation{ID: operationID, PoolID: p.ID, InstanceID: next.InstanceID, Kind: kind, Digest: digest, State: "prepared", CreatedAt: time.Now().UTC(), Before: p.Scheduling, After: next}
 	if err = h.writePoolOperation(op); err != nil {
-		c.JSON(503, gin.H{"error": "pool_audit_unavailable"})
+		c.JSON(503, gin.H{"error": "pool_audit_unavailable", "message": safePoolPersistMessage(err)})
 		return
 	}
 	path, errPath := filepath.EvalSymlinks(h.configFilePath)
@@ -352,7 +402,7 @@ func (h *Handler) mutatePoolScheduling(c *gin.Context, kind string) {
 		}
 		op.State = "failed"
 		_ = h.writePoolOperation(op)
-		c.JSON(503, gin.H{"error": "policy_persist_failed", "operation_id": operationID})
+		c.JSON(503, gin.H{"error": "policy_persist_failed", "operation_id": operationID, "message": safePoolPersistMessage(errPath)})
 		return
 	}
 	op.State = "committed"
@@ -374,26 +424,31 @@ func (h *Handler) mutatePoolScheduling(c *gin.Context, kind string) {
 
 func (h *Handler) respondPoolOperation(c *gin.Context, op *poolSchedulingOperation, p config.AccountPool) {
 	view, _ := h.authManager.PoolSchedulingView(p.ID)
+	globalEnabled := view.IsolationEnabled && (h.cfg == nil || h.cfg.AccountPools.Enabled)
 	state := op.State
 	status := 200
+	errCode := ""
 	if state == "prepared" {
 		state = "pending"
 		status = 202
 	} else if state == "failed" {
 		status = 409
+		errCode = "policy_persist_failed"
 	} else if p.Scheduling == nil || p.Scheduling.InstanceID != op.InstanceID || p.Scheduling.Revision < op.After.Revision {
 		state = "not_committed"
 		status = 409
+		errCode = "policy_conflict"
 	} else if p.Scheduling.Revision > op.After.Revision {
 		state = "superseded"
 	} else if !reflect.DeepEqual(*p.Scheduling, op.After) || view.Drift {
 		state = "not_committed"
 		status = 409
-	} else if view.EffectiveRevision != op.After.Revision && p.IsEnabled() {
+		errCode = "policy_conflict"
+	} else if !p.IsEnabled() || !globalEnabled {
+		state = "saved_disabled"
+	} else if view.EffectiveRevision != op.After.Revision {
 		state = "pending"
 		status = 202
-	} else if !p.IsEnabled() {
-		state = "saved_disabled"
 	} else {
 		state = "effective"
 	}
@@ -403,7 +458,17 @@ func (h *Handler) respondPoolOperation(c *gin.Context, op *poolSchedulingOperati
 	if p.Scheduling != nil {
 		persisted = p.Scheduling.Revision
 	}
-	c.JSON(status, gin.H{"operation_id": op.ID, "state": state, "target_revision": op.After.Revision, "persisted_revision": persisted, "effective_revision": view.EffectiveRevision})
+	body := gin.H{
+		"operation_id":       op.ID,
+		"state":              state,
+		"target_revision":    op.After.Revision,
+		"persisted_revision": persisted,
+		"effective_revision": view.EffectiveRevision,
+	}
+	if errCode != "" {
+		body["error"] = errCode
+	}
+	c.JSON(status, body)
 }
 
 func (h *Handler) GetPoolSchedulingOperation(c *gin.Context) {

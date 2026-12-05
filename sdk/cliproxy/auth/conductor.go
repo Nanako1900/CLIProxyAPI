@@ -297,6 +297,8 @@ type Manager struct {
 	quotaShadowClosing sync.WaitGroup
 	// quotaShadowLast retains the latest session and serializes file ownership across reloads.
 	quotaShadowLast *quotaShadowRecorder
+	// accountRPM observes 60-second sliding-window RPM per credential across all pools.
+	accountRPM *authRPMTracker
 }
 
 // NewManager constructs a manager with optional custom selector and hook.
@@ -323,6 +325,7 @@ func NewManager(store Store, selector Selector, hook Hook) *Manager {
 		homePrepareFlights:    make(map[string]*homeAuthPrepareFlight),
 		providerOffsets:       make(map[string]int),
 		modelPoolOffsets:      make(map[string]int),
+		accountRPM:            newAuthRPMTracker(),
 	}
 	// atomic.Value requires non-nil initial value.
 	manager.runtimeConfig.Store(&internalconfig.Config{})

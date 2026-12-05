@@ -8,6 +8,7 @@ import { useAuthStore, useConfigStore, useNotificationStore } from '@/stores';
 import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 import {
   accountPoolsConnection,
+  classifyAccountPoolError,
   configMembershipPatch,
   poolConfigPatch,
   validatePoolDraft,
@@ -95,32 +96,15 @@ function PoolWorkspace({ apiBase, connected }: { apiBase: string; connected: boo
     return () => window.removeEventListener('beforeunload', handler);
   }, [dirty, saving]);
 
-  const reportError = useCallback((failure: unknown) => {
-    const details = failure as { status?: number; apiCode?: string };
-    const codes = [
-      'pool_must_be_disabled',
-      'pool_not_empty',
-      'pool_state_unavailable',
-      'membership_not_confirmed',
-      'pool_id_retired',
-      'pool_experiment_active',
-      'policy_activation_pending',
-    ];
-    const key =
-      details.status === 412
-        ? 'conflict'
-        : details.apiCode === 'credential_busy'
-          ? 'busy'
-          : details.apiCode === 'membership_source_managed'
-            ? 'source_managed'
-            : codes.includes(details.apiCode || '')
-              ? details.apiCode!
-              : details.status === 404
-                ? 'unsupported'
-                : 'failed';
-    // Validation errors may contain configured secrets; only display known messages.
-    setError(key);
-  }, []);
+  const reportError = useCallback(
+    (failure: unknown) => {
+      const classified = classifyAccountPoolError(failure);
+      setError(classified.code);
+      if (classified.requiresRefresh) setNeedsRefresh(true);
+      notify(t(`account_pools.${classified.code}`, { defaultValue: t('account_pools.failed') }), 'error');
+    },
+    [notify, t]
+  );
 
   const load = useCallback(async (): Promise<PoolSnapshot | undefined> => {
     if (!connected) {
@@ -195,7 +179,6 @@ function PoolWorkspace({ apiBase, connected }: { apiBase: string; connected: boo
   const mutationFailed = (failure: unknown) => {
     if (alive.current) {
       reportError(failure);
-      setNeedsRefresh(true);
     }
   };
   const save = async () => {
@@ -320,7 +303,7 @@ function PoolWorkspace({ apiBase, connected }: { apiBase: string; connected: boo
       )}
       {error && (
         <div role="alert" className="error-box">
-          {t(`account_pools.${error}`)}
+          {t(`account_pools.${error}`, { defaultValue: t('account_pools.failed') })}
         </div>
       )}
       {needsRefresh && snapshot && (

@@ -548,3 +548,80 @@ func TestPoolSchedulingPublishGPTRPMGuardAndExperimentRateLimitCheck(t *testing.
 		t.Fatalf("expected experiment_admission_mismatch for diverging rate-limit, got %d %s", expResp.Code, expResp.Body.String())
 	}
 }
+
+func TestPoolSchedulingSaveGuardsAndErrorMessages(t *testing.T) {
+	h, r := poolSchedulingHandlerFixture(t)
+	r.POST("/pools/:id/policy/validate", h.ValidatePoolScheduling)
+	r.GET("/config", h.ConfigV8)
+	r.GET("/account-pools/credentials", h.ListPoolCredentials)
+
+	// 1. Validate returns a descriptive error message when a field is invalid.
+	bad := h.authManager.LegacyPoolPolicy("alpha")
+	bad.Affinity.TTL = "invalid-duration"
+	badResp := poolSchedulingRequest(t, r, "POST", "/pools/alpha/policy/validate", policyBody(t, bad), "", "")
+	if badResp.Code != 422 || !strings.Contains(ojson.GetBytes(badResp.Body.Bytes(), "message").String(), "affinity.ttl") {
+		t.Fatalf("expected descriptive validation message, got %d %s", badResp.Code, badResp.Body.String())
+	}
+
+	// 2. Direct quota-aware publish without promotion returns quota_requires_experiment.
+	read := poolSchedulingRequest(t, r, "GET", "/pools/alpha/workspace", nil, "", "")
+	quotaPolicy := h.authManager.LegacyPoolPolicy("alpha")
+	quotaPolicy.Selection = config.PoolSelectionPolicy{
+		Algorithm:         "quota-aware",
+		FallbackAlgorithm: "round-robin",
+		SoftLimitPercent:  90,
+		MaxQuotaAge:       "5m",
+	}
+	quotaResp := poolSchedulingRequest(t, r, "PUT", "/pools/alpha/policy", policyBody(t, quotaPolicy), read.Header().Get("ETag"), uuid.NewString())
+	if quotaResp.Code != 409 || ojson.GetBytes(quotaResp.Body.Bytes(), "error").String() != "quota_requires_experiment" {
+		t.Fatalf("expected quota_requires_experiment, got %d %s", quotaResp.Code, quotaResp.Body.String())
+	}
+
+	// 3. Publish a policy with an empty tier (members: []) and verify PATCH /config round-trip succeeds without false 409.
+	p := h.authManager.LegacyPoolPolicy("alpha")
+	p.Tiers = append(p.Tiers, config.PoolTier{ID: "backup", Priority: 0, Members: []config.PoolTierMember{}})
+	pub := poolSchedulingRequest(t, r, "PUT", "/pools/alpha/policy", policyBody(t, p), read.Header().Get("ETag"), uuid.NewString())
+	if pub.Code != 200 {
+		t.Fatalf("publish with empty tier failed: %d %s", pub.Code, pub.Body.String())
+	}
+
+	readConfig := func() *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest("GET", "/config", nil))
+		return w
+	}
+	cfgResp := readConfig()
+	if cfgResp.Code != 200 {
+		t.Fatalf("get config failed: %d", cfgResp.Code)
+	}
+	poolsRaw := ojson.GetBytes(cfgResp.Body.Bytes(), "routing.account-pools.pools").Raw
+	doc := ojson.NewDocString(`{"routing":{"account-pools":{"enabled":true}}}`)
+	_ = doc.SetRaw("routing.account-pools.pools", poolsRaw)
+	_ = doc.Set("routing.account-pools.pools.0.name", "Alpha Renamed")
+	patchResp := poolSchedulingRequest(t, r, "PATCH", "/config", doc.Bytes(), cfgResp.Header().Get("ETag"), "")
+	if patchResp.Code != 200 {
+		t.Fatalf("expected PATCH /config round-trip with migrated pool to succeed, got %d %s", patchResp.Code, patchResp.Body.String())
+	}
+
+	// 4. Publishing a policy while global account-pools isolation is disabled returns saved_disabled (not stuck pending).
+	cfgResp2 := readConfig()
+	disableDoc := ojson.NewDocString(`{"routing":{"account-pools":{"enabled":false}}}`)
+	if resp := poolSchedulingRequest(t, r, "PATCH", "/config", disableDoc.Bytes(), cfgResp2.Header().Get("ETag"), ""); resp.Code != 200 {
+		t.Fatalf("disable isolation: %d %s", resp.Code, resp.Body.String())
+	}
+	h.authManager.SetConfig(h.cfg)
+	readBeta := poolSchedulingRequest(t, r, "GET", "/pools/beta/workspace", nil, "", "")
+	if ojson.GetBytes(readBeta.Body.Bytes(), "workspace.isolation_enabled").Bool() {
+		t.Fatalf("expected isolation_enabled=false, got %s", readBeta.Body.String())
+	}
+	betaPub := poolSchedulingRequest(t, r, "PUT", "/pools/beta/policy", policyBody(t, h.authManager.LegacyPoolPolicy("beta")), readBeta.Header().Get("ETag"), uuid.NewString())
+	if betaPub.Code != 200 || ojson.GetBytes(betaPub.Body.Bytes(), "state").String() != "saved_disabled" {
+		t.Fatalf("expected 200 saved_disabled when global isolation is off, got %d %s", betaPub.Code, betaPub.Body.String())
+	}
+
+	// 5. ListPoolCredentials exposes RPM and in_flight fields.
+	creds := poolSchedulingRequest(t, r, "GET", "/account-pools/credentials", nil, "", "")
+	if creds.Code != 200 || !ojson.GetBytes(creds.Body.Bytes(), "items.0.rpm_used").Exists() || !ojson.GetBytes(creds.Body.Bytes(), "items.0.rpm_limit").Exists() {
+		t.Fatalf("expected RPM fields in ListPoolCredentials, got %d %s", creds.Code, creds.Body.String())
+	}
+}

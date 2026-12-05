@@ -193,6 +193,29 @@ func finalizePoolRPM(ctx context.Context, a *Auth, err error) {
 	}
 }
 
+func (m *Manager) observeAccountRPM(authID string) uint64 {
+	if m == nil || m.accountRPM == nil || authID == "" {
+		return 0
+	}
+	return m.accountRPM.record(authID, time.Now())
+}
+
+func (m *Manager) refundAccountRPM(authID string, token uint64) {
+	if m == nil || m.accountRPM == nil || authID == "" || token == 0 {
+		return
+	}
+	m.accountRPM.refund(authID, token)
+}
+
+func (m *Manager) finalizeAccountRPMObservation(ctx context.Context, a *Auth, token uint64, err error) {
+	if a == nil || token == 0 {
+		return
+	}
+	if err != nil && !executor.UpstreamAttempted(ctx) && isRequestScopedError(err) {
+		m.refundAccountRPM(a.ID, token)
+	}
+}
+
 func (m *Manager) executeInPool(ctx context.Context, target ProviderExecutor, a *Auth, req executor.Request, opts executor.Options) (executor.Response, error) {
 	if err := checkPoolRequest(ctx, req); err != nil {
 		return executor.Response{}, err
@@ -202,9 +225,11 @@ func (m *Manager) executeInPool(ctx context.Context, target ProviderExecutor, a 
 		return executor.Response{}, err
 	}
 	defer release()
+	obsToken := m.observeAccountRPM(a.ID)
 	opts = poolExecutionOptions(ctx, opts)
 	resp, errExec := target.Execute(ctx, a, req, opts)
 	finalizePoolRPM(ctx, a, errExec)
+	m.finalizeAccountRPMObservation(ctx, a, obsToken, errExec)
 	return resp, errExec
 }
 
@@ -217,9 +242,11 @@ func (m *Manager) countInPool(ctx context.Context, target ProviderExecutor, a *A
 		return executor.Response{}, err
 	}
 	defer release()
+	obsToken := m.observeAccountRPM(a.ID)
 	opts = poolExecutionOptions(ctx, opts)
 	resp, errCount := target.CountTokens(ctx, a, req, opts)
 	finalizePoolRPM(ctx, a, errCount)
+	m.finalizeAccountRPMObservation(ctx, a, obsToken, errCount)
 	return resp, errCount
 }
 
@@ -231,9 +258,11 @@ func (m *Manager) streamInPool(ctx context.Context, target ProviderExecutor, a *
 	if err != nil {
 		return nil, err
 	}
+	obsToken := m.observeAccountRPM(a.ID)
 	opts = poolExecutionOptions(ctx, opts)
 	result, errStream := target.ExecuteStream(ctx, a, req, opts)
 	finalizePoolRPM(ctx, a, errStream)
+	m.finalizeAccountRPMObservation(ctx, a, obsToken, errStream)
 	if errStream != nil || result == nil || result.Chunks == nil {
 		release()
 		return result, errStream

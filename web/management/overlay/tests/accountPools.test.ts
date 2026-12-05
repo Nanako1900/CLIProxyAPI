@@ -6,8 +6,10 @@ import i18n from '../src/i18n';
 import { apiClient } from '../src/services/api/client';
 import {
   accountPoolsConnection,
+  classifyAccountPoolError,
   configPoolMembers,
   configMembershipPatch,
+  normalizePoolDraft,
   poolBaseURL,
   poolConfigPatch,
   readPoolDraft,
@@ -533,4 +535,90 @@ test('accounts with the same plugin label expose distinct file identities', () =
   expect(markup).toContain('kiro-one.json');
   expect(markup).toContain('kiro-two.json');
   expect(markup).toContain('Kiro (kiro-one.json)');
+});
+
+test('draft normalization ignores empty strategy and stale unscoped pool-id; error classifier avoids unnecessary lockouts', () => {
+  const draft = readPoolDraft(config);
+  const noisy = structuredClone(draft);
+  noisy.settings.pools[0].strategy = '';
+  noisy.settings.unscoped = { mode: 'deny', 'pool-id': '' };
+  noisy.clients[0].enabled = true;
+  expect(samePoolDraft(draft, noisy)).toBe(true);
+  const clean = normalizePoolDraft(noisy);
+  expect(clean.settings.pools[0].strategy).toBeUndefined();
+  expect(clean.settings.unscoped).toEqual({ mode: 'deny' });
+
+  expect(classifyAccountPoolError({ status: 412 })).toEqual({
+    code: 'conflict',
+    requiresRefresh: true,
+  });
+  expect(classifyAccountPoolError({ apiCode: 'pool_policy_endpoint_required' })).toEqual({
+    code: 'pool_policy_endpoint_required',
+    requiresRefresh: true,
+  });
+  expect(classifyAccountPoolError({ apiCode: 'invalid_config' })).toEqual({
+    code: 'invalid_config',
+    requiresRefresh: false,
+  });
+  expect(classifyAccountPoolError({ apiCode: 'credential_busy' })).toEqual({
+    code: 'busy',
+    requiresRefresh: false,
+  });
+});
+
+test('member rows and pool overview cards render live RPM status and quick navigation', async () => {
+  const previous = i18n.language;
+  try {
+    await i18n.changeLanguage('en');
+    const current = snapshot();
+    current.members = [
+      {
+        ...member,
+        id: 'codex-1.json',
+        name: 'Codex One',
+        rpm_used: 6,
+        rpm_limit: 8,
+        in_flight: 1,
+      },
+      {
+        ...member,
+        id: 'codex-2.json',
+        name: 'Codex Two',
+        rpm_used: 3,
+        rpm_limit: 0,
+        cooldown_seconds: 25,
+      },
+    ];
+    const membersHtml = renderToStaticMarkup(
+      createElement(PoolMembers, {
+        snapshot: current,
+        filter: '*',
+        disabled: false,
+        dirty: false,
+        onFilter() {},
+        onAssign() {},
+      })
+    );
+    expect(membersHtml).toContain('6 / 8 RPM');
+    expect(membersHtml).toContain('3 RPM');
+    expect(membersHtml).toContain('Cooldown 25s');
+
+    const cardsHtml = renderToStaticMarkup(
+      createElement(PoolControls, {
+        draft: current.draft,
+        savedIds: ['basic', 'premium'],
+        disabled: false,
+        apiBase: 'https://proxy.test',
+        counts: { basic: 2 },
+        memberStats: { basic: { rpmUsed: 9, rpmCapacity: 16, inFlight: 1 } },
+        onChange() {},
+        onOpenPool() {},
+      })
+    );
+    expect(cardsHtml).toContain('9 / 16 RPM');
+    expect(cardsHtml).toContain('In flight 1');
+    expect(cardsHtml).toContain(i18n.t('pool_scheduling.open'));
+  } finally {
+    await i18n.changeLanguage(previous);
+  }
 });

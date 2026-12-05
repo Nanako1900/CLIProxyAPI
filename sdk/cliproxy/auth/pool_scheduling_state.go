@@ -135,19 +135,55 @@ func (m *Manager) acquireScheduledPool(ctx context.Context) (func(), error) {
 	return state.runtime.capacity.acquire(ctx, wait)
 }
 
+// PoolDecisionCandidate is a secret-free per-account evaluation snapshot for one decision.
+type PoolDecisionCandidate struct {
+	Ref             string `json:"ref"`
+	Status          string `json:"status"`
+	TierID          string `json:"tier_id,omitempty"`
+	Priority        int    `json:"priority"`
+	Weight          int    `json:"weight"`
+	RPMUsed         int    `json:"rpm_used"`
+	RPMLimit        int    `json:"rpm_limit"`
+	InFlight        int    `json:"in_flight"`
+	CooldownSeconds int    `json:"cooldown_seconds,omitempty"`
+}
+
+// PoolDecisionDetail explains why a routed request went to its target account.
+type PoolDecisionDetail struct {
+	Algorithm           string                  `json:"algorithm"`
+	EffectiveAlgorithm  string                  `json:"effective_algorithm,omitempty"`
+	SelectionMode       string                  `json:"selection_mode"`
+	Affinity            string                  `json:"affinity"`
+	BoundRef            string                  `json:"bound_ref,omitempty"`
+	TierID              string                  `json:"tier_id,omitempty"`
+	Priority            int                     `json:"priority"`
+	Weight              int                     `json:"weight"`
+	RPMUsed             int                     `json:"rpm_used"`
+	RPMLimit            int                     `json:"rpm_limit"`
+	InFlight            int                     `json:"in_flight"`
+	QueuedMs            int64                   `json:"queued_ms,omitempty"`
+	TriedCount          int                     `json:"tried_count,omitempty"`
+	TotalMembers        int                     `json:"total_members"`
+	EligibleInTier      int                     `json:"eligible_in_tier"`
+	ExcludedSummary     map[string]int          `json:"excluded_summary,omitempty"`
+	Candidates          []PoolDecisionCandidate `json:"candidates,omitempty"`
+	CandidatesTruncated bool                    `json:"candidates_truncated,omitempty"`
+}
+
 // PoolDecision is a bounded secret-free decision projection, never a request log.
 type PoolDecision struct {
-	ID             uint64    `json:"id"`
-	Timestamp      time.Time `json:"timestamp"`
-	Model          string    `json:"model"`
-	PolicyRevision uint64    `json:"policy_revision"`
-	ExperimentID   string    `json:"experiment_id,omitempty"`
-	Arm            string    `json:"arm"`
-	Actual         string    `json:"actual,omitempty"`
-	Shadow         string    `json:"shadow,omitempty"`
-	Comparable     bool      `json:"comparable"`
-	Candidates     int       `json:"candidates"`
-	Reason         string    `json:"reason"`
+	ID             uint64              `json:"id"`
+	Timestamp      time.Time           `json:"timestamp"`
+	Model          string              `json:"model"`
+	PolicyRevision uint64              `json:"policy_revision"`
+	ExperimentID   string              `json:"experiment_id,omitempty"`
+	Arm            string              `json:"arm"`
+	Actual         string              `json:"actual,omitempty"`
+	Shadow         string              `json:"shadow,omitempty"`
+	Comparable     bool                `json:"comparable"`
+	Candidates     int                 `json:"candidates"`
+	Reason         string              `json:"reason"`
+	Detail         *PoolDecisionDetail `json:"detail,omitempty"`
 }
 type PoolCounters struct {
 	Selections    uint64 `json:"selections"`
@@ -175,13 +211,15 @@ func (c *PoolCounters) add(other PoolCounters) {
 
 type PoolMetrics struct {
 	PoolCounters
-	Since       time.Time `json:"since"`
-	WindowStart time.Time `json:"window_start"`
-	WindowEnd   time.Time `json:"window_end"`
-	InFlight    int       `json:"in_flight"`
-	Queued      int       `json:"queued"`
-	RPMQueued   int       `json:"rpm_queued"`
-	Scope       string    `json:"scope"`
+	Since            time.Time `json:"since"`
+	WindowStart      time.Time `json:"window_start"`
+	WindowEnd        time.Time `json:"window_end"`
+	InFlight         int       `json:"in_flight"`
+	Queued           int       `json:"queued"`
+	RPMQueued        int       `json:"rpm_queued"`
+	RPMUsedTotal     int       `json:"rpm_used_total"`
+	RPMCapacityTotal int       `json:"rpm_capacity_total"`
+	Scope            string    `json:"scope"`
 }
 type poolSchedulingStats struct {
 	mu        sync.Mutex

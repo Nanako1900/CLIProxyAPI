@@ -9,6 +9,7 @@ import {
   type PoolMember,
   type ConfigPoolMember,
 } from '@/services/api/accountPools';
+import { RpmBadge } from '@/features/poolScheduling/RpmBadge';
 import styles from './AccountPoolsPage.module.scss';
 
 export function PoolMembers({
@@ -122,6 +123,18 @@ export function PoolMembers({
                   {t(`account_pools.source_${source}`)}
                   {runtime?.disabled && ` · ${t('account_pools.disabled_member')}`}
                 </small>
+                {runtime && (
+                  <RpmBadge
+                    used={runtime.rpm_used ?? 0}
+                    limit={runtime.rpm_limit ?? 0}
+                    resetSeconds={runtime.rpm_reset_seconds ?? 0}
+                    inFlight={runtime.in_flight ?? 0}
+                    disabled={runtime.disabled}
+                    unavailable={runtime.unavailable}
+                    cooldownSeconds={runtime.cooldown_seconds}
+                    compact
+                  />
+                )}
                 {pending && (
                   <small role="status" className={styles.pending}>
                     {t('account_pools.pending', {

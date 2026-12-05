@@ -9,19 +9,28 @@ import {
   applyRulePreset,
   draftIsDirty,
   effectiveRulePreset,
+  isBlockingSchedulingError,
+  isUnconfirmedWriteFailure,
   policyIsDirty,
   candidateIsDirty,
   reconcilePublishedDraft,
   makePolicyDraft,
   refreshPolicyDraft,
   movePolicyMember,
+  normalizePolicy,
   operationConfirmed,
   poolSchedulingConnection,
+  rpmTone,
+  samePolicy,
   schedulingError,
+  schedulingErrorDetail,
+  validatePolicyDraftClient,
   type PoolPolicy,
   type WorkspaceSnapshot,
 } from '../src/services/api/poolScheduling';
 import { PolicyEditor } from '../src/features/poolScheduling/PolicyEditor';
+import { RpmBadge } from '../src/features/poolScheduling/RpmBadge';
+import { DecisionsPanel, ExplainPanel } from '../src/features/poolScheduling/DecisionTrace';
 import { Metrics } from '../src/features/poolScheduling/PoolSchedulingPage';
 
 const policy: PoolPolicy = {
@@ -350,4 +359,226 @@ test('provider edits and key rotation preserve pool scheduling identities', asyn
     get.mockRestore();
     put.mockRestore();
   }
+});
+
+test('canonical policy equality, client validation and error classification prevent ghost drafts and silent save failures', () => {
+  const reordered: PoolPolicy = {
+    'unlisted-members': 'disabled',
+    tiers: [
+      { members: [{ weight: 2, 'credential-ref': 'cred-a' }], priority: 10, id: 'primary' },
+      { id: 'backup', priority: 0, members: [] },
+    ],
+    admission: { 'max-queued': 8, 'max-in-flight': 4 },
+    retry: {
+      'max-acquire-wait': '0s',
+      'max-attempts-total': 10,
+      'max-credentials-per-round': 0,
+      'extra-rounds': 2,
+    },
+    affinity: { 'rebind-on': 'quota', subagents: true, ttl: '1h', enabled: true },
+    selection: { algorithm: 'round-robin', 'soft-limit-percent': 80 },
+    'rule-preset': 'default',
+    'rate-limit': { 'per-account-rpm': 0, 'max-queued': 0, 'max-wait': '0s' },
+  };
+  expect(samePolicy(policy, reordered)).toBe(true);
+  expect(normalizePolicy(reordered)['rule-preset']).toBeUndefined();
+
+  const members = [
+    {
+      ref: 'cred-a',
+      id: 'a',
+      name: 'Account A',
+      provider: 'codex',
+      source: 'credential',
+      disabled: false,
+      quota_state: 'unknown' as const,
+      in_flight: 0,
+    },
+  ];
+  expect(validatePolicyDraftClient(policy, members, { isLivePolicy: true })).toEqual({});
+
+  const quotaDraft = structuredClone(policy);
+  quotaDraft.selection.algorithm = 'quota-aware';
+  quotaDraft.selection['soft-limit-percent'] = 80;
+  quotaDraft.selection['max-quota-age'] = '5m';
+  expect(
+    validatePolicyDraftClient(quotaDraft, members, {
+      isLivePolicy: true,
+      currentLiveAlgorithm: 'round-robin',
+    })['selection.algorithm']
+  ).toBe('error_quota_requires_experiment');
+  expect(
+    validatePolicyDraftClient(quotaDraft, members, {
+      isLivePolicy: true,
+      currentLiveAlgorithm: 'quota-aware',
+    })['selection.algorithm']
+  ).toBeUndefined();
+  expect(
+    validatePolicyDraftClient(quotaDraft, members, { isLivePolicy: false })['selection.algorithm']
+  ).toBeUndefined();
+
+  const broken = structuredClone(policy);
+  broken['rule-preset'] = 'gpt-rpm-guard';
+  broken['rate-limit'] = { 'per-account-rpm': 0, 'max-queued': 10, 'max-wait': '99m' };
+  broken.affinity.ttl = 'bad';
+  broken.retry['max-attempts-total'] = 0;
+  const fieldErrors = validatePolicyDraftClient(broken, [], { isLivePolicy: true });
+  expect(fieldErrors['rate-limit.per-account-rpm']).toBe('validation_rpm_positive');
+  expect(fieldErrors['rate-limit.max-wait']).toBe('validation_wait_duration');
+  expect(fieldErrors['affinity.ttl']).toBe('validation_affinity_ttl');
+  expect(fieldErrors['retry.max-attempts-total']).toBe('validation_attempts_min');
+  expect(fieldErrors['tiers.missing']).toBe('validation_missing_members');
+
+  expect(isUnconfirmedWriteFailure({ status: 400, apiCode: 'invalid_policy' })).toBe(false);
+  expect(isUnconfirmedWriteFailure({ status: 409, apiCode: 'quota_requires_experiment' })).toBe(
+    false
+  );
+  expect(isUnconfirmedWriteFailure({ status: 501, apiCode: 'storage_capability_unsupported' })).toBe(
+    false
+  );
+  expect(isUnconfirmedWriteFailure({ status: 503, apiCode: 'policy_persist_failed' })).toBe(false);
+  expect(isUnconfirmedWriteFailure({ status: 502 })).toBe(true);
+  expect(isUnconfirmedWriteFailure(new Error('network_lost'))).toBe(true);
+  expect(isBlockingSchedulingError('storage_capability_unsupported')).toBe(true);
+  expect(isBlockingSchedulingError('invalid_policy')).toBe(false);
+  expect(
+    schedulingErrorDetail({ data: { message: 'policy affinity.ttl must be positive' } })
+  ).toBe('policy affinity.ttl must be positive');
+  expect(schedulingErrorDetail({ data: { message: 'invalid sk-secret-token value' } })).toBe('');
+
+  const isolatedOff = structuredClone(snapshot);
+  isolatedOff.workspace.isolation_enabled = false;
+  isolatedOff.workspace.effective_revision = 0;
+  expect(
+    operationConfirmed(
+      {
+        operation_id: 'op-1',
+        state: 'saved_disabled',
+        target_revision: 1,
+        persisted_revision: 1,
+        effective_revision: 0,
+      },
+      isolatedOff
+    )
+  ).toBe(true);
+});
+
+test('RPM badge, explain simulator, and decision trace clearly render RPM status and routing reasons', async () => {
+  await i18n.changeLanguage('en');
+  expect(rpmTone(0, 8)).toBe('idle');
+  expect(rpmTone(4, 8)).toBe('ok');
+  expect(rpmTone(6, 8)).toBe('warn');
+  expect(rpmTone(8, 8)).toBe('full');
+  expect(rpmTone(3, 0)).toBe('ok');
+
+  const cappedBadge = renderToStaticMarkup(
+    createElement(RpmBadge, {
+      used: 8,
+      limit: 8,
+      resetSeconds: 17,
+      inFlight: 2,
+      cooldownSeconds: 42,
+    })
+  );
+  expect(cappedBadge).toContain('8 / 8 RPM');
+  expect(cappedBadge).toContain('slot in 17s');
+  expect(cappedBadge).toContain('In flight 2');
+  expect(cappedBadge).toContain('Cooldown 42s');
+
+  const uncappedBadge = renderToStaticMarkup(createElement(RpmBadge, { used: 5, limit: 0 }));
+  expect(uncappedBadge).toContain('5 RPM');
+
+  const traceView = structuredClone(snapshot.workspace);
+  traceView.members = [
+    {
+      ref: 'cred-a',
+      id: 'a',
+      name: 'Account Alpha',
+      provider: 'codex',
+      source: 'credential',
+      disabled: false,
+      quota_state: 'unknown',
+      in_flight: 1,
+      rpm_used: 3,
+      rpm_limit: 8,
+    },
+    {
+      ref: 'cred-b',
+      id: 'b',
+      name: 'Account Beta',
+      provider: 'codex',
+      source: 'credential',
+      disabled: false,
+      quota_state: 'unknown',
+      in_flight: 0,
+      rpm_used: 8,
+      rpm_limit: 8,
+    },
+  ];
+  traceView.recent = [
+    {
+      id: 1,
+      timestamp: '2026-12-05T10:00:00Z',
+      model: 'gpt-5',
+      policy_revision: 1,
+      arm: 'baseline',
+      actual: 'cred-a',
+      comparable: true,
+      candidates: 1,
+      reason: 'policy_pick',
+      detail: {
+        algorithm: 'round-robin',
+        effective_algorithm: 'round-robin',
+        selection_mode: 'rpm_spillover',
+        affinity: 'no_session',
+        tier_id: 'primary',
+        priority: 10,
+        weight: 2,
+        rpm_used: 3,
+        rpm_limit: 8,
+        in_flight: 1,
+        total_members: 2,
+        eligible_in_tier: 1,
+        excluded_summary: { rpm_limited: 1 },
+        candidates: [
+          {
+            ref: 'cred-a',
+            status: 'selected',
+            tier_id: 'primary',
+            priority: 10,
+            weight: 2,
+            rpm_used: 3,
+            rpm_limit: 8,
+            in_flight: 1,
+          },
+          {
+            ref: 'cred-b',
+            status: 'rpm_limited',
+            tier_id: 'primary',
+            priority: 10,
+            weight: 1,
+            rpm_used: 8,
+            rpm_limit: 8,
+            in_flight: 0,
+          },
+        ],
+      },
+    },
+  ];
+  const decisionsHtml = renderToStaticMarkup(createElement(DecisionsPanel, { view: traceView }));
+  expect(decisionsHtml).toContain('Account Alpha');
+  expect(decisionsHtml).toContain('3 / 8 RPM');
+  expect(decisionsHtml).toContain('Bypassed 1 RPM-saturated account(s)');
+  expect(decisionsHtml).toContain('Details');
+
+  const explainHtml = renderToStaticMarkup(
+    createElement(ExplainPanel, {
+      pool: traceView,
+      policy,
+      draftDirty: true,
+      connection: poolSchedulingConnection(),
+    })
+  );
+  expect(explainHtml).toContain('Simulating unsaved draft');
+  expect(explainHtml).toContain('Simulate');
 });

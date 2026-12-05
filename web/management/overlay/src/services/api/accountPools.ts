@@ -41,6 +41,12 @@ export type PoolMember = {
   pool_id: string;
   source: 'credential' | 'config' | 'plugin';
   disabled: boolean;
+  unavailable?: boolean;
+  cooldown_seconds?: number;
+  in_flight?: number;
+  rpm_used?: number;
+  rpm_limit?: number;
+  rpm_reset_seconds?: number;
   etag: string;
 };
 export type ConfigPoolMember = {
@@ -95,20 +101,64 @@ export function readPoolDraft(config: Record<string, unknown>): PoolDraft {
   };
 }
 
-export function poolConfigPatch(draft: PoolDraft) {
+export function normalizePoolDraft(draft: PoolDraft): PoolDraft {
+  const unscopedMode = draft.settings.unscoped.mode || 'deny';
+  const unscopedPoolId = text(draft.settings.unscoped['pool-id']).trim();
+  const unscoped: PoolSettings['unscoped'] =
+    unscopedMode === 'default' && unscopedPoolId
+      ? { mode: 'default', 'pool-id': unscopedPoolId }
+      : { mode: unscopedMode };
+  const normalizeClient = (client: PoolClient): PoolClient => {
+    const copy = structuredClone(client);
+    copy.id = text(copy.id).trim();
+    if ('api-key' in copy && copy['api-key'] !== undefined) {
+      copy['api-key'] = text(copy['api-key']).trim();
+    }
+    if ('provider' in copy && copy.provider !== undefined) {
+      copy.provider = text(copy.provider).trim();
+    }
+    if (copy.enabled === undefined) {
+      copy.enabled = true;
+    }
+    copy['allowed-pools'] = list(copy['allowed-pools']).map(text);
+    return copy;
+  };
   return {
-    routing: { 'account-pools': draft.settings },
+    settings: {
+      enabled: draft.settings.enabled === true,
+      unscoped,
+      pools: draft.settings.pools.map((entry) => {
+        const pool = structuredClone(entry);
+        pool.id = text(pool.id).trim();
+        pool.name = text(pool.name).trim();
+        pool.enabled = pool.enabled === true;
+        if (!pool.strategy) {
+          delete pool.strategy;
+        }
+        return pool;
+      }),
+    },
+    clients: draft.clients.map(normalizeClient),
+    providerClients: draft.providerClients.map(normalizeClient),
+    legacyGrants: list(draft.legacyGrants).map(text),
+  };
+}
+
+export function poolConfigPatch(draft: PoolDraft) {
+  const clean = normalizePoolDraft(draft);
+  return {
+    routing: { 'account-pools': clean.settings },
     access: {
-      clients: draft.clients,
-      'provider-clients': draft.providerClients,
-      'legacy-key-pools': draft.legacyGrants,
+      clients: clean.clients,
+      'provider-clients': clean.providerClients,
+      'legacy-key-pools': clean.legacyGrants,
     },
   };
 }
 
 export function samePoolDraft(left: PoolDraft, right: PoolDraft): boolean {
   const ordered = (draft: PoolDraft) =>
-    JSON.stringify(draft, (_key, value: unknown) =>
+    JSON.stringify(normalizePoolDraft(draft), (_key, value: unknown) =>
       isRecord(value)
         ? Object.fromEntries(
             Object.keys(value)
@@ -118,6 +168,39 @@ export function samePoolDraft(left: PoolDraft, right: PoolDraft): boolean {
         : value
     );
   return ordered(left) === ordered(right);
+}
+
+const safePoolAdminErrorCodes = new Set([
+  'pool_must_be_disabled',
+  'pool_not_empty',
+  'pool_state_unavailable',
+  'membership_not_confirmed',
+  'pool_id_retired',
+  'pool_experiment_active',
+  'policy_activation_pending',
+  'pool_policy_endpoint_required',
+  'precondition_required',
+  'pool_disabled',
+  'invalid_config',
+  'invalid_pool_assignment',
+]);
+
+export function classifyAccountPoolError(failure: unknown): { code: string; requiresRefresh: boolean } {
+  const details = failure as { status?: number; apiCode?: string };
+  if (details.status === 412) return { code: 'conflict', requiresRefresh: true };
+  if (details.apiCode === 'credential_busy') return { code: 'busy', requiresRefresh: false };
+  if (details.apiCode === 'membership_source_managed') {
+    return { code: 'source_managed', requiresRefresh: false };
+  }
+  if (details.apiCode && safePoolAdminErrorCodes.has(details.apiCode)) {
+    const requiresRefresh =
+      details.apiCode === 'membership_not_confirmed' ||
+      details.apiCode === 'pool_state_unavailable' ||
+      details.apiCode === 'pool_policy_endpoint_required';
+    return { code: details.apiCode, requiresRefresh };
+  }
+  if (details.status === 404) return { code: 'unsupported', requiresRefresh: false };
+  return { code: 'failed', requiresRefresh: false };
 }
 
 // Remove only named references. Wildcard grants retain their existing meaning.

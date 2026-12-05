@@ -29,15 +29,22 @@ func (h *Handler) ListPoolCredentials(c *gin.Context) {
 		return
 	}
 	type member struct {
-		ID        string `json:"id"`
-		AuthIndex string `json:"auth_index"`
-		Name      string `json:"name"`
-		Provider  string `json:"provider"`
-		PoolID    string `json:"pool_id"`
-		Source    string `json:"source"`
-		Disabled  bool   `json:"disabled"`
-		ETag      string `json:"etag"`
+		ID              string `json:"id"`
+		AuthIndex       string `json:"auth_index"`
+		Name            string `json:"name"`
+		Provider        string `json:"provider"`
+		PoolID          string `json:"pool_id"`
+		Source          string `json:"source"`
+		Disabled        bool   `json:"disabled"`
+		Unavailable     bool   `json:"unavailable,omitempty"`
+		CooldownSeconds int    `json:"cooldown_seconds,omitempty"`
+		InFlight        int    `json:"in_flight"`
+		RPMUsed         int    `json:"rpm_used"`
+		RPMLimit        int    `json:"rpm_limit"`
+		RPMResetSeconds int    `json:"rpm_reset_seconds,omitempty"`
+		ETag            string `json:"etag"`
 	}
+	metrics := h.authManager.AccountRuntimeMetricsSnapshot()
 	items := make([]member, 0)
 	for _, a := range h.authManager.List() {
 		if a == nil {
@@ -56,7 +63,23 @@ func (h *Handler) ListPoolCredentials(c *gin.Context) {
 		if name == "" {
 			name = a.ID
 		}
-		items = append(items, member{a.ID, a.Index, name, a.Provider, a.AccountPoolID(), source, a.Disabled, credentialPoolETag(a)})
+		m := metrics[a.ID]
+		items = append(items, member{
+			ID:              a.ID,
+			AuthIndex:       a.Index,
+			Name:            name,
+			Provider:        a.Provider,
+			PoolID:          a.AccountPoolID(),
+			Source:          source,
+			Disabled:        a.Disabled,
+			Unavailable:     m.Unavailable,
+			CooldownSeconds: m.CooldownSeconds,
+			InFlight:        m.InFlight,
+			RPMUsed:         m.RPMUsed,
+			RPMLimit:        m.RPMLimit,
+			RPMResetSeconds: m.RPMResetSeconds,
+			ETag:            credentialPoolETag(a),
+		})
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].ID < items[j].ID })
 	c.Header("Cache-Control", "no-store")

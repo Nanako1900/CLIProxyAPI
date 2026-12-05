@@ -9,6 +9,54 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// normalizePoolPolicyForCompare canonicalizes nil vs empty slices so JSON/YAML round-trips
+// never falsely look like an unauthorized edit to a pool's scheduling subtree.
+func normalizePoolPolicyForCompare(p config.PoolPolicy) config.PoolPolicy {
+	out := p.Clone()
+	if len(out.Tiers) == 0 {
+		out.Tiers = nil
+	} else {
+		for i := range out.Tiers {
+			if len(out.Tiers[i].Members) == 0 {
+				out.Tiers[i].Members = nil
+			}
+		}
+	}
+	if out.RulePreset == config.PoolRulePresetDefault {
+		out.RulePreset = ""
+	}
+	if !out.RateLimit.Enabled() && out.RateLimit.MaxQueued == 0 && (out.RateLimit.MaxWait == "" || out.RateLimit.MaxWait == "0s") {
+		out.RateLimit = config.PoolRateLimitPolicy{}
+	}
+	return out
+}
+
+func poolSchedulingEqual(a, b *config.PoolScheduling) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	na := a.Clone()
+	nb := b.Clone()
+	na.ActivePolicy = normalizePoolPolicyForCompare(na.ActivePolicy)
+	nb.ActivePolicy = normalizePoolPolicyForCompare(nb.ActivePolicy)
+	if na.Experiment.CandidatePolicy != nil {
+		c := normalizePoolPolicyForCompare(*na.Experiment.CandidatePolicy)
+		na.Experiment.CandidatePolicy = &c
+	}
+	if nb.Experiment.CandidatePolicy != nil {
+		c := normalizePoolPolicyForCompare(*nb.Experiment.CandidatePolicy)
+		nb.Experiment.CandidatePolicy = &c
+	}
+	return reflect.DeepEqual(na, nb)
+}
+
+func accountPoolEqualForGuard(a, b config.AccountPool) bool {
+	if a.ID != b.ID || a.Name != b.Name || a.IsEnabled() != b.IsEnabled() || a.Strategy != b.Strategy {
+		return false
+	}
+	return poolSchedulingEqual(a.Scheduling, b.Scheduling)
+}
+
 // The generic configuration editor must not bypass the pool publication ledger.
 func (h *Handler) validatePoolSchedulingConfigEdit(c *gin.Context, before *yaml.Node, next *config.Config) bool {
 	previous := map[string]*config.PoolScheduling{}
@@ -34,14 +82,14 @@ func (h *Handler) validatePoolSchedulingConfigEdit(c *gin.Context, before *yaml.
 				return false
 			}
 		}
-		if old := definitions[p.ID]; old.Scheduling != nil && !reflect.DeepEqual(old, p) {
+		if old := definitions[p.ID]; old.Scheduling != nil && !accountPoolEqualForGuard(old, p) {
 			version := strings.TrimSpace(c.GetHeader("If-Match"))
 			if version == "" || version == "*" {
 				c.JSON(428, gin.H{"error": "precondition_required"})
 				return false
 			}
 		}
-		if !reflect.DeepEqual(previous[p.ID], p.Scheduling) {
+		if !poolSchedulingEqual(previous[p.ID], p.Scheduling) {
 			c.JSON(409, gin.H{"error": "pool_policy_endpoint_required"})
 			return false
 		}

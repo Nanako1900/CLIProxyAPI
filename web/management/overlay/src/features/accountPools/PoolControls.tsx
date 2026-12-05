@@ -95,7 +95,12 @@ export function PoolEditor({
             ariaLabel={t('account_pools.strategy')}
             value={pool.strategy || ''}
             disabled={disabled}
-            onChange={(strategy) => onChange({ ...pool, strategy })}
+            onChange={(strategy) => {
+              const next = { ...pool };
+              if (strategy) next.strategy = strategy;
+              else delete next.strategy;
+              onChange(next);
+            }}
             options={['', 'round-robin', 'weighted-round-robin', 'fill-first'].map((value) => ({
               value,
               label: t(`account_pools.strategy_${value || 'inherit'}`),
@@ -107,13 +112,23 @@ export function PoolEditor({
   );
 }
 
+export type PoolCardRuntimeStat = {
+  rpmUsed: number;
+  rpmCapacity: number;
+  inFlight: number;
+};
+
 export function PoolControls({
   draft,
   savedIds,
   disabled,
   apiBase,
   counts = {},
+  memberStats = {},
+  directSaveAvailable = false,
   onChange,
+  onSaveDraft,
+  onOpenPool,
   onDelete,
   onMembers,
 }: {
@@ -122,7 +137,11 @@ export function PoolControls({
   disabled: boolean;
   apiBase: string;
   counts?: Record<string, number>;
+  memberStats?: Record<string, PoolCardRuntimeStat>;
+  directSaveAvailable?: boolean;
   onChange: (draft: PoolDraft) => void;
+  onSaveDraft?: (draft: PoolDraft) => Promise<boolean>;
+  onOpenPool?: (id: string) => void;
   onDelete?: (id: string) => void;
   onMembers?: (id: string) => void;
 }) {
@@ -131,6 +150,7 @@ export function PoolControls({
   const [protocol, setProtocol] = useState('openai');
   const [editor, setEditor] = useState<{ index: number | null; pool: Pool } | null>(null);
   const [invalid, setInvalid] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const edit = (index: number | null) => {
     setInvalid(false);
     setEditor({
@@ -139,9 +159,10 @@ export function PoolControls({
         index === null ? { id: '', name: '', enabled: true } : { ...draft.settings.pools[index] },
     });
   };
-  const apply = () => {
-    if (!editor || disabled) return;
-    const pool = { ...editor.pool, name: editor.pool.name.trim() };
+  const buildNextDraft = (): PoolDraft | null => {
+    if (!editor || disabled) return null;
+    const pool = { ...editor.pool, id: editor.pool.id.trim(), name: editor.pool.name.trim() };
+    if (!pool.strategy) delete pool.strategy;
     if (
       !/^[a-z][a-z0-9-]{0,47}$/.test(pool.id) ||
       !pool.name ||
@@ -149,9 +170,9 @@ export function PoolControls({
       draft.settings.pools.some((item, index) => index !== editor.index && item.id === pool.id)
     ) {
       setInvalid(true);
-      return;
+      return null;
     }
-    onChange({
+    return {
       ...draft,
       settings: {
         ...draft.settings,
@@ -160,7 +181,22 @@ export function PoolControls({
             ? [...draft.settings.pools, pool]
             : draft.settings.pools.map((item, index) => (index === editor.index ? pool : item)),
       },
-    });
+    };
+  };
+  const apply = async () => {
+    const nextDraft = buildNextDraft();
+    if (!nextDraft) return;
+    if (directSaveAvailable && onSaveDraft) {
+      setSubmitting(true);
+      try {
+        const ok = await onSaveDraft(nextDraft);
+        if (ok) setEditor(null);
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+    onChange(nextDraft);
     setEditor(null);
   };
   const copy = async (url: string) =>
@@ -199,12 +235,22 @@ export function PoolControls({
         {draft.settings.pools.map((pool, index) => {
           const saved = savedIds.includes(pool.id);
           const url = poolBaseURL(apiBase, pool.id, protocol);
+          const stat = memberStats[pool.id];
+          const scheduling = pool.scheduling as
+            | { revision?: number; 'active-policy'?: { selection?: { algorithm?: string } } }
+            | undefined;
+          const modeLabel = scheduling
+            ? t(
+                `pool_scheduling.value_${scheduling['active-policy']?.selection?.algorithm || 'round-robin'}`,
+                { defaultValue: scheduling['active-policy']?.selection?.algorithm || 'round-robin' }
+              )
+            : t(`account_pools.strategy_${pool.strategy || 'inherit'}`);
           return (
             <article className={styles.poolCard} key={pool.id}>
               <div className={styles.poolTitle}>
                 <div>
                   <h3>{pool.name}</h3>
-                  <code>{pool.id}</code>
+                  <code>/pools/{pool.id}</code>
                 </div>
                 <span className={`${styles.badge} ${pool.enabled ? styles.enabled : ''}`}>
                   {t(
@@ -220,8 +266,28 @@ export function PoolControls({
                 <span>
                   <b>{counts[pool.id] || 0}</b> {t('account_pools.accounts_unit')}
                 </span>
-                <span>{t(`account_pools.strategy_${pool.strategy || 'inherit'}`)}</span>
+                <span>{modeLabel}</span>
               </div>
+              {stat && (
+                <div className={styles.poolStats}>
+                  <span className={styles.statChip}>
+                    {stat.rpmCapacity > 0
+                      ? t('pool_scheduling.rpm_usage', {
+                          used: stat.rpmUsed,
+                          limit: stat.rpmCapacity,
+                        })
+                      : t('pool_scheduling.rpm_observed', { used: stat.rpmUsed })}
+                  </span>
+                  {stat.inFlight > 0 && (
+                    <span className={styles.statChip}>
+                      {t('pool_scheduling.in_flight')} {stat.inFlight}
+                    </span>
+                  )}
+                  {scheduling?.revision ? (
+                    <span className={styles.statChip}>v{scheduling.revision}</span>
+                  ) : null}
+                </div>
+              )}
               <div className={styles.endpoint}>
                 <span>{t('account_pools.base_url')}</span>
                 <div>
@@ -237,6 +303,15 @@ export function PoolControls({
                 </div>
               </div>
               <footer className={styles.cardActions}>
+                {saved && onOpenPool && (
+                  <Button
+                    size="sm"
+                    disabled={disabled}
+                    onClick={() => onOpenPool(pool.id)}
+                  >
+                    {t('pool_scheduling.open')} →
+                  </Button>
+                )}
                 <Button
                   size="sm"
                   variant="secondary"
@@ -276,14 +351,23 @@ export function PoolControls({
         open={Boolean(editor)}
         title={t(editor?.index === null ? 'account_pools.add_pool' : 'account_pools.edit_pool')}
         onClose={() => setEditor(null)}
-        closeDisabled={disabled}
+        closeDisabled={disabled || submitting}
         footer={
           <>
-            <Button variant="secondary" disabled={disabled} onClick={() => setEditor(null)}>
+            <Button
+              variant="secondary"
+              disabled={disabled || submitting}
+              onClick={() => setEditor(null)}
+            >
               {t('account_pools.cancel')}
             </Button>
-            <Button disabled={disabled} type="submit" form="pool-editor-form">
-              {t('account_pools.apply_draft')}
+            <Button
+              disabled={disabled || submitting}
+              loading={submitting}
+              type="submit"
+              form="pool-editor-form"
+            >
+              {t(directSaveAvailable && onSaveDraft ? 'account_pools.save' : 'account_pools.apply_draft')}
             </Button>
           </>
         }
@@ -293,7 +377,7 @@ export function PoolControls({
             id="pool-editor-form"
             onSubmit={(event) => {
               event.preventDefault();
-              apply();
+              void apply();
             }}
           >
             <PoolEditor
@@ -301,7 +385,7 @@ export function PoolControls({
               lockedId={
                 editor.index !== null && savedIds.includes(draft.settings.pools[editor.index].id)
               }
-              disabled={disabled}
+              disabled={disabled || submitting}
               onChange={(pool) => setEditor({ ...editor, pool })}
             />
             {invalid && (
@@ -349,7 +433,10 @@ export function PoolSettings({
             onChange={(mode) =>
               onChange({
                 ...draft,
-                settings: { ...draft.settings, unscoped: { mode, 'pool-id': '' } },
+                settings: {
+                  ...draft.settings,
+                  unscoped: mode === 'default' ? { mode, 'pool-id': '' } : { mode },
+                },
               })
             }
           />
