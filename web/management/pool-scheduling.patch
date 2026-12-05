@@ -59,7 +59,7 @@
    },
    "quota_shadow": {
      "title": "Quota shadow",
-@@ -2901,5 +2904,175 @@
+@@ -2901,5 +2904,177 @@
      "moved_hint": "These links show current form values. Open the dedicated panel to edit identities, inspect runtime state and manage client samples.",
      "rule_native_title": "Native-client recognition",
      "rule_native": "Standard Messages require x-app=cli, a parseable UA in the baseline major/minor release line at or above its patch version, claude-code-20250219, valid metadata.user_id, and an allowed entrypoint. count_tokens omits the metadata requirement. Measured Haiku helper profiles have narrow exceptions. OAuth uses the CLI profile; API keys normally retain caller-owned headers unless a CLI fingerprint profile or cloaking applies."
@@ -223,6 +223,8 @@
 +    "value_default": "Standard (no per-account RPM cap)",
 +    "value_gpt-rpm-guard": "GPT per-account RPM guard (8 RPM + queue)",
 +    "per_account_rpm": "Max RPM per account (0 = unlimited)",
++    "rpm_burst": "Burst smoothing cap (0 = off)",
++    "rpm_affinity_wait": "Sticky session grace wait (e.g. 3s)",
 +    "rpm_max_queued": "RPM queue capacity (0 = no queue)",
 +    "rpm_max_wait": "RPM max queue wait (e.g. 15s)",
 +    "rpm_hint": "60-second sliding window per account. Saturated accounts spill over to idle accounts; when all accounts are saturated, requests queue fairly and return HTTP 429 with Retry-After if the queue is full or predicted wait exceeds max wait.",
@@ -249,7 +251,7 @@
    },
    "quota_shadow": {
      "title": "할당량 섀도 모드",
-@@ -2901,5 +2904,175 @@
+@@ -2901,5 +2904,177 @@
      "moved_hint": "링크에는 현재 폼 값을 표시합니다. 별도 패널에서 식별 정보를 편집하고 실행 상태와 샘플을 관리하세요.",
      "rule_native_title": "네이티브 클라이언트 인식",
      "rule_native": "일반 Messages는 x-app=cli, 기준과 같은 major/minor 및 기준 이상의 patch 버전 UA, claude-code-20250219, 유효한 metadata.user_id와 허용된 진입점이 필요합니다. count_tokens는 metadata를 요구하지 않습니다. 측정된 Haiku helper에는 제한된 예외가 있습니다. OAuth는 CLI 프로필을 사용하며 API Key는 CLI fingerprint-profile이나 cloaking이 적용되지 않으면 호출자 헤더를 유지합니다."
@@ -413,6 +415,8 @@
 +    "value_default": "기본 (계정별 RPM 제한 없음)",
 +    "value_gpt-rpm-guard": "GPT 계정별 RPM 보호 (8 RPM + 대기열)",
 +    "per_account_rpm": "계정당 최대 RPM (0 = 무제한)",
++    "rpm_burst": "버스트 스무딩 상한 (0 = 끔)",
++    "rpm_affinity_wait": "고정 세션 유예 대기 (예: 3s)",
 +    "rpm_max_queued": "RPM 대기열 상한 (0 = 없음)",
 +    "rpm_max_wait": "RPM 최대 대기 시간 (예: 15s)",
 +    "rpm_hint": "계정별 60초 슬라이딩 윈도우입니다. 포화된 계정은 여유 계정으로 분산되며, 모든 계정이 가득 차면 공정 대기열에 진입하고 대기열 포화 또는 예상 대기 초과 시 Retry-After와 함께 HTTP 429를 반환합니다.",
@@ -439,7 +443,7 @@
    },
    "quota_shadow": {
      "title": "Теневой режим квот",
-@@ -2895,5 +2898,175 @@
+@@ -2895,5 +2898,177 @@
      "moved_hint": "Ссылки показывают текущие значения формы. Отдельная панель позволяет менять идентификацию, смотреть состояние и управлять образцами.",
      "rule_native_title": "Распознавание нативного клиента",
      "rule_native": "Для обычных Messages нужны x-app=cli, корректный UA с теми же major/minor и patch не ниже базового, claude-code-20250219, допустимый metadata.user_id и разрешённая точка входа. count_tokens не требует metadata. Для измеренных Haiku helper есть узкие исключения. OAuth использует CLI-профиль; API Key обычно сохраняет заголовки клиента, если не задан CLI fingerprint-profile или cloaking."
@@ -603,6 +607,8 @@
 +    "value_default": "Стандартный (без лимита RPM на аккаунт)",
 +    "value_gpt-rpm-guard": "Защита RPM аккаунта GPT (8 RPM + очередь)",
 +    "per_account_rpm": "Макс. RPM на аккаунт (0 = без лимита)",
++    "rpm_burst": "Лимит сглаживания всплесков (0 = выкл)",
++    "rpm_affinity_wait": "Короткое ожидание сессии (напр. 3s)",
 +    "rpm_max_queued": "Размер очереди RPM (0 = отключена)",
 +    "rpm_max_wait": "Макс. ожидание RPM (напр. 15s)",
 +    "rpm_hint": "Скользящее окно 60 секунд на аккаунт. Перегруженные аккаунты передают запросы свободным; при заполнении всех аккаунтов запросы встают в честную очередь и возвращают HTTP 429 с Retry-After при переполнении или превышении ожидания.",
@@ -629,7 +635,7 @@
    },
    "quota_shadow": {
      "title": "Kota gölge modu",
-@@ -2901,5 +2904,175 @@
+@@ -2901,5 +2904,177 @@
      "moved_hint": "Bağlantılar mevcut form değerlerini gösterir. Kimlik düzenleme, çalışma durumu ve örnek yönetimi için ayrı paneli açın.",
      "rule_native_title": "Yerel istemci tanıma",
      "rule_native": "Standart Messages için x-app=cli, tabanla aynı major/minor ve en az taban patch sürümünde geçerli UA, claude-code-20250219, geçerli metadata.user_id ve izinli giriş gerekir. count_tokens metadata istemez. Ölçülmüş Haiku helper profillerinde dar istisnalar vardır. OAuth CLI profili kullanır; API Key, CLI fingerprint-profile veya cloaking uygulanmadıkça gelen başlıkları korur."
@@ -793,6 +799,8 @@
 +    "value_default": "Standart (hesap başı RPM sınırı yok)",
 +    "value_gpt-rpm-guard": "GPT hesap başı RPM koruması (8 RPM + kuyruk)",
 +    "per_account_rpm": "Hesap başına maks. RPM (0 = sınırsız)",
++    "rpm_burst": "Ani yük yumuşatma sınırı (0 = kapalı)",
++    "rpm_affinity_wait": "Sabit oturum kısa bekleme (örn. 3s)",
 +    "rpm_max_queued": "RPM kuyruk kapasitesi (0 = yok)",
 +    "rpm_max_wait": "RPM maks. bekleme (örn. 15s)",
 +    "rpm_hint": "Hesap başına 60 saniyelik kayan pencere. Dolu hesaplar boşta olanlara taşar; tüm hesaplar doluysa istekler adil kuyruğa alınır ve kuyruk dolduğunda veya tahmini bekleme aşıldığında Retry-After ile HTTP 429 döner.",
@@ -819,7 +827,7 @@
    },
    "quota_shadow": {
      "title": "Chế độ bóng hạn mức",
-@@ -2907,5 +2910,175 @@
+@@ -2907,5 +2910,177 @@
      "moved_hint": "Các liên kết hiển thị giá trị biểu mẫu hiện tại. Mở bảng riêng để chỉnh danh tính, xem trạng thái và quản lý mẫu.",
      "rule_native_title": "Nhận dạng ứng dụng gốc",
      "rule_native": "Messages chuẩn cần x-app=cli, UA hợp lệ cùng major/minor và patch không thấp hơn cơ sở, claude-code-20250219, metadata.user_id hợp lệ và điểm vào được phép. count_tokens không yêu cầu metadata. Haiku helper đã đo có ngoại lệ hẹp. OAuth dùng hồ sơ CLI; API Key thường giữ header đầu vào trừ khi có CLI fingerprint-profile hoặc cloaking."
@@ -983,6 +991,8 @@
 +    "value_default": "Mặc định (không giới hạn RPM từng tài khoản)",
 +    "value_gpt-rpm-guard": "Bảo vệ RPM tài khoản GPT (8 RPM + hàng đợi)",
 +    "per_account_rpm": "RPM tối đa mỗi tài khoản (0 = không giới hạn)",
++    "rpm_burst": "Giới hạn làm mượt đột biến (0 = tắt)",
++    "rpm_affinity_wait": "Chờ ngắn phiên dính (vd: 3s)",
 +    "rpm_max_queued": "Sức chứa hàng đợi RPM (0 = tắt)",
 +    "rpm_max_wait": "Chờ tối đa RPM (vd: 15s)",
 +    "rpm_hint": "Cửa sổ trượt 60 giây cho từng tài khoản. Tài khoản đầy tự động chuyển sang tài khoản còn trống; khi toàn bộ nhóm đầy sẽ xếp hàng công bằng và trả HTTP 429 kèm Retry-After nếu đầy hàng đợi hoặc vượt thời gian chờ.",
@@ -1009,7 +1019,7 @@
    },
    "quota_shadow": {
      "title": "额度影子模式",
-@@ -2899,5 +2902,175 @@
+@@ -2899,5 +2902,177 @@
      "moved_hint": "以下链接显示当前表单值。打开独立面板可编辑身份、查看运行状态并管理客户端样本。",
      "rule_native_title": "原生客户端识别",
      "rule_native": "标准 Messages 需要 x-app=cli、可解析且与基线同 major/minor 且 patch 不低于基线的 UA、claude-code-20250219、有效的 metadata.user_id，以及允许的入口。count_tokens 不要求 metadata；实测的 Haiku helper 有严格限定的例外。OAuth 使用 CLI 档案，API Key 默认保留调用方头，除非指定 CLI fingerprint-profile 或启用 cloaking。"
@@ -1173,6 +1183,8 @@
 +    "value_default": "通用默认（不限单号 RPM）",
 +    "value_gpt-rpm-guard": "GPT 单号 RPM 保护（8 RPM + 排队）",
 +    "per_account_rpm": "单账号最高 RPM（0 = 不限）",
++    "rpm_burst": "突发平滑上限（0 = 关闭，如 2）",
++    "rpm_affinity_wait": "黏性会话短等待（如 3s）",
 +    "rpm_max_queued": "RPM 排队上限（0 = 不排队）",
 +    "rpm_max_wait": "RPM 最长等待（如 15s）",
 +    "rpm_hint": "单账号按 60 秒滑动窗口限流。满载账号自动溢出至池内其余可用账号；全池满载时进入公平队列，队列满或预估等待超过上限时直接返回 HTTP 429 及 Retry-After。",
@@ -1199,7 +1211,7 @@
    },
    "quota_shadow": {
      "title": "額度影子模式",
-@@ -2927,5 +2930,175 @@
+@@ -2927,5 +2930,177 @@
      "version_split": "UA 版本 {{ua}} 與 billing 基線 {{billing}} 不一致。自動更新只改變 UA，此處不代表完整客戶端檔案已同步。",
      "rule_native_title": "原生用戶端識別",
      "rule_native": "標準 Messages 需要 x-app=cli、可解析且與基線相同 major/minor 且 patch 不低於基線的 UA、claude-code-20250219、有效的 metadata.user_id，以及允許的入口。count_tokens 不要求 metadata；實測的 Haiku helper 有嚴格限定的例外。OAuth 使用 CLI 檔案，API Key 預設保留呼叫方標頭，除非指定 CLI fingerprint-profile 或啟用 cloaking。"
@@ -1363,6 +1375,8 @@
 +    "value_default": "通用預設（不限單號 RPM）",
 +    "value_gpt-rpm-guard": "GPT 單號 RPM 保護（8 RPM + 排隊）",
 +    "per_account_rpm": "單帳號最高 RPM（0 = 不限）",
++    "rpm_burst": "突發平滑上限（0 = 關閉，如 2）",
++    "rpm_affinity_wait": "黏性會話短等待（如 3s）",
 +    "rpm_max_queued": "RPM 排隊上限（0 = 不排隊）",
 +    "rpm_max_wait": "RPM 最長等待（如 15s）",
 +    "rpm_hint": "單帳號採 60 秒滑動視窗限流。滿載帳號自動溢流至池內其餘可用帳號；全池滿載時進入公平佇列，佇列滿或預估等待超過上限時直接回傳 HTTP 429 與 Retry-After。",

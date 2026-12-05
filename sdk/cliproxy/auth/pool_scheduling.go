@@ -54,6 +54,8 @@ type poolRequestState struct {
 	attempts     atomic.Int64
 	pendingRPMMu sync.Mutex
 	pendingRPM   *poolRPMReservation
+	pendingCapMu sync.Mutex
+	pendingCap   func()
 }
 
 func (s *poolRequestState) setPendingRPM(res *poolRPMReservation) {
@@ -70,9 +72,19 @@ func (s *poolRequestState) setPendingRPM(res *poolRPMReservation) {
 	}
 }
 
-func (s *poolRequestState) commitPendingRPM(authID string) {
+func (s *poolRequestState) hasPendingRPM(authID string) bool {
+	if s == nil || authID == "" {
+		return false
+	}
+	s.pendingRPMMu.Lock()
+	ok := s.pendingRPM != nil && s.pendingRPM.authID == authID
+	s.pendingRPMMu.Unlock()
+	return ok
+}
+
+func (s *poolRequestState) commitPendingRPM(authID string) bool {
 	if s == nil {
-		return
+		return false
 	}
 	s.pendingRPMMu.Lock()
 	res := s.pendingRPM
@@ -80,9 +92,10 @@ func (s *poolRequestState) commitPendingRPM(authID string) {
 		res.commit()
 		s.pendingRPM = nil
 		s.pendingRPMMu.Unlock()
-		return
+		return true
 	}
 	s.pendingRPMMu.Unlock()
+	return false
 }
 
 func (s *poolRequestState) refundPendingRPM() {
@@ -96,9 +109,43 @@ func (s *poolRequestState) refundPendingRPM() {
 	res.refund()
 }
 
+func (s *poolRequestState) setPendingCapacity(release func()) {
+	if s == nil {
+		if release != nil {
+			release()
+		}
+		return
+	}
+	s.pendingCapMu.Lock()
+	previous := s.pendingCap
+	s.pendingCap = release
+	s.pendingCapMu.Unlock()
+	if previous != nil {
+		previous()
+	}
+}
+
+func (s *poolRequestState) takePendingCapacity() func() {
+	if s == nil {
+		return nil
+	}
+	s.pendingCapMu.Lock()
+	release := s.pendingCap
+	s.pendingCap = nil
+	s.pendingCapMu.Unlock()
+	return release
+}
+
+func (s *poolRequestState) releasePendingCapacity() {
+	if release := s.takePendingCapacity(); release != nil {
+		release()
+	}
+}
+
 func (m *Manager) refundPendingPoolRPM(ctx context.Context) {
 	if state := scheduledRequest(ctx); state != nil {
 		state.refundPendingRPM()
+		state.releasePendingCapacity()
 	}
 }
 
@@ -165,12 +212,104 @@ func poolBasicSelector(algorithm string) Selector {
 	}
 }
 
-func poolPolicySelector(policy config.PoolPolicy, prior Selector, previous *config.PoolPolicy) Selector {
+type poolLoadLookupFunc func(authID string) (rpmUsed int, inFlight int)
+
+// poolLoadBalancedSelector prefers the least-loaded ready accounts (lowest active
+// RPM + in-flight count, normalized by weight for weighted-round-robin) before
+// delegating ties to the underlying fallback selector. Placed inside SessionAffinitySelector
+// so healthy bound sessions preserve prompt-cache affinity while new/spillover traffic spreads.
+type poolLoadBalancedSelector struct {
+	fallback Selector
+	weighted bool
+	loadOf   poolLoadLookupFunc
+}
+
+func (s *poolLoadBalancedSelector) Pick(ctx context.Context, provider, model string, opts executor.Options, auths []*Auth) (*Auth, error) {
+	if len(auths) <= 1 || s.loadOf == nil {
+		return s.fallback.Pick(ctx, provider, model, opts, auths)
+	}
+	candidates := preferCodexWebsocketAuths(ctx, provider, highestPriorityAuths(auths))
+	if len(candidates) <= 1 {
+		return s.fallback.Pick(ctx, provider, model, opts, candidates)
+	}
+	best := make([]*Auth, 0, len(candidates))
+	if s.weighted {
+		if positive := positiveWeightAuths(candidates); len(positive) > 0 {
+			candidates = positive
+		}
+		minRatio := math.Inf(1)
+		for _, a := range candidates {
+			if a == nil {
+				continue
+			}
+			rpmUsed, inFlight := s.loadOf(a.ID)
+			w := authWeight(a)
+			if w < 1 {
+				w = 1
+			}
+			ratio := float64(rpmUsed+inFlight) / float64(w)
+			if ratio < minRatio-1e-6 {
+				minRatio = ratio
+				best = []*Auth{a}
+			} else if math.Abs(ratio-minRatio) <= 1e-6 {
+				best = append(best, a)
+			}
+		}
+	} else {
+		minLoad := math.MaxInt
+		for _, a := range candidates {
+			if a == nil {
+				continue
+			}
+			rpmUsed, inFlight := s.loadOf(a.ID)
+			load := rpmUsed + inFlight
+			if load < minLoad {
+				minLoad = load
+				best = []*Auth{a}
+			} else if load == minLoad {
+				best = append(best, a)
+			}
+		}
+	}
+	if len(best) == 0 {
+		best = candidates
+	}
+	return s.fallback.Pick(ctx, provider, model, opts, best)
+}
+
+func (m *Manager) poolLoadLookup(rpm *poolRPMLimiter) poolLoadLookupFunc {
+	return func(authID string) (int, int) {
+		rpmUsed := 0
+		if rpm != nil {
+			rpmUsed = rpm.usedForAuth(authID, rpm.now())
+		}
+		inFlight := 0
+		if m != nil {
+			m.mu.RLock()
+			inFlight = m.poolActive[authID]
+			m.mu.RUnlock()
+		}
+		return rpmUsed, inFlight
+	}
+}
+
+func poolPolicySelector(policy config.PoolPolicy, prior Selector, previous *config.PoolPolicy, loadOf ...poolLoadLookupFunc) Selector {
 	algorithm := policy.Selection.Algorithm
 	if algorithm == "quota-aware" {
 		algorithm = policy.Selection.FallbackAlgorithm
 	}
 	var fallback Selector = poolBasicSelector(algorithm)
+	var lookup poolLoadLookupFunc
+	if len(loadOf) > 0 {
+		lookup = loadOf[0]
+	}
+	if policy.RateLimit.Enabled() && algorithm != "fill-first" && lookup != nil {
+		fallback = &poolLoadBalancedSelector{
+			fallback: fallback,
+			weighted: algorithm == "weighted-round-robin",
+			loadOf:   lookup,
+		}
+	}
 	if policy.Selection.Algorithm == "quota-aware" {
 		fallback = &poolQuotaSelector{fallback: fallback, policy: policy.Selection}
 	}
@@ -188,7 +327,7 @@ func poolPolicySelector(policy config.PoolPolicy, prior Selector, previous *conf
 }
 
 func samePoolSelection(a, b config.PoolPolicy) bool {
-	return a.Selection == b.Selection && a.Affinity == b.Affinity && a.UnlistedMembers == b.UnlistedMembers && reflect.DeepEqual(a.Tiers, b.Tiers)
+	return a.Selection == b.Selection && a.Affinity == b.Affinity && a.UnlistedMembers == b.UnlistedMembers && a.RateLimit.Enabled() == b.RateLimit.Enabled() && reflect.DeepEqual(a.Tiers, b.Tiers)
 }
 
 func (m *Manager) reconcilePoolRuntimesLocked(cfg *config.Config) {
@@ -234,11 +373,12 @@ func (m *Manager) reconcilePoolRuntimesLocked(cfg *config.Config) {
 					r.selector = prior.selector
 				}
 			}
+			loadLookup := m.poolLoadLookup(r.rpm)
 			if r.selector == nil {
 				if prior != nil && prior.config.InstanceID == s.InstanceID {
-					r.selector = poolPolicySelector(s.ActivePolicy, prior.selector, &prior.config.ActivePolicy)
+					r.selector = poolPolicySelector(s.ActivePolicy, prior.selector, &prior.config.ActivePolicy, loadLookup)
 				} else {
-					r.selector = poolPolicySelector(s.ActivePolicy, nil, nil)
+					r.selector = poolPolicySelector(s.ActivePolicy, nil, nil, loadLookup)
 				}
 			}
 			if s.Experiment.Mode != "off" && s.Experiment.CandidatePolicy != nil {
@@ -246,7 +386,7 @@ func (m *Manager) reconcilePoolRuntimesLocked(cfg *config.Config) {
 					r.candidate = prior.candidate
 				}
 				if r.candidate == nil {
-					r.candidate = poolPolicySelector(*s.Experiment.CandidatePolicy, nil, nil)
+					r.candidate = poolPolicySelector(*s.Experiment.CandidatePolicy, nil, nil, loadLookup)
 				}
 			}
 			next[p.ID] = r
@@ -446,9 +586,61 @@ func poolPolicyAuth(a *Auth, policy config.PoolPolicy) *Auth {
 	return compilePoolPolicy(policy).apply(a)
 }
 
-func priorityOrderedAuthIDs(auths []*Auth) []string {
+func (m *Manager) notifyPoolRPMTopologyChange(poolID string) {
+	if m == nil || poolID == "" {
+		return
+	}
+	m.mu.RLock()
+	r := m.poolRuntimes[poolID]
+	m.mu.RUnlock()
+	if r != nil && r.rpm != nil {
+		r.rpm.wakeForReeval()
+	}
+}
+
+func singleSchedulingProvider(providers []string, candidates []*Auth) string {
+	single := ""
+	for _, a := range candidates {
+		if a == nil {
+			continue
+		}
+		p := canonicalSchedulingProvider(executorKeyFromAuth(a))
+		if p == "" || p == "mixed" {
+			continue
+		}
+		if single == "" {
+			single = p
+		} else if single != p {
+			return ""
+		}
+	}
+	if single != "" {
+		return single
+	}
+	for _, raw := range providers {
+		p := canonicalSchedulingProvider(raw)
+		if p == "" || p == "mixed" {
+			continue
+		}
+		if single == "" {
+			single = p
+		} else if single != p {
+			return ""
+		}
+	}
+	return single
+}
+
+func withPoolTransportProvider(ctx context.Context, singleProvider string) context.Context {
+	if singleProvider == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, weightedTransportProviderKey{}, singleProvider)
+}
+
+func orderedWaitAuthIDs(ctx context.Context, auths []*Auth, boundID, singleProvider string, rpm *poolRPMLimiter, rpmNow time.Time, active map[string]int) ([]string, map[string]int) {
 	if len(auths) == 0 {
-		return nil
+		return nil, nil
 	}
 	ordered := make([]*Auth, 0, len(auths))
 	for _, a := range auths {
@@ -456,18 +648,38 @@ func priorityOrderedAuthIDs(auths []*Auth) []string {
 			ordered = append(ordered, a)
 		}
 	}
+	preferWS := executor.DownstreamWebsocket(ctx) && singleProvider == "codex"
+	rpmUsed := make(map[string]int, len(ordered))
+	if rpm != nil {
+		for _, a := range ordered {
+			rpmUsed[a.ID] = rpm.usedForAuth(a.ID, rpmNow)
+		}
+	}
 	sort.Slice(ordered, func(i, j int) bool {
-		pi, pj := authPriority(ordered[i]), authPriority(ordered[j])
+		ai, aj := ordered[i], ordered[j]
+		pi, pj := authPriority(ai), authPriority(aj)
 		if pi != pj {
 			return pi > pj
 		}
-		return ordered[i].ID < ordered[j].ID
+		if boundID != "" && (ai.ID == boundID) != (aj.ID == boundID) {
+			return ai.ID == boundID
+		}
+		if preferWS && authWebsocketsEnabled(ai) != authWebsocketsEnabled(aj) {
+			return authWebsocketsEnabled(ai)
+		}
+		li, lj := rpmUsed[ai.ID]+active[ai.ID], rpmUsed[aj.ID]+active[aj.ID]
+		if li != lj {
+			return li < lj
+		}
+		return ai.ID < aj.ID
 	})
 	ids := make([]string, len(ordered))
+	tierPriority := make(map[string]int, len(ordered))
 	for i, a := range ordered {
 		ids[i] = a.ID
+		tierPriority[a.ID] = authPriority(a)
 	}
-	return ids
+	return ids, tierPriority
 }
 
 func mergeTransientAuthIDs(selector Selector, base map[string]struct{}, extra map[string]struct{}) map[string]struct{} {
@@ -497,6 +709,7 @@ func (m *Manager) pickScheduledPool(ctx context.Context, providers []string, mod
 		return nil, nil, "", &poolError{"pool_state_unavailable", 503}
 	}
 	state.refundPendingRPM()
+	state.releasePendingCapacity()
 	if scheduler, _ := m.snapshotPluginScheduler(); pluginSchedulerIsActive(scheduler) {
 		return nil, nil, "", &poolError{"pool_adapter_unsupported", 501}
 	}
@@ -584,6 +797,7 @@ func (m *Manager) pickScheduledPool(ctx context.Context, providers []string, mod
 			transient = mergeTransientAuthIDs(selector, transient, excludeSaturated)
 		}
 		pickCtx := selectorContextForAvailableAuths(planExcluded.withContext(ctx), selector, model)
+		pickCtx = withPoolTransportProvider(pickCtx, singleSchedulingProvider(providers, available))
 		pickCtx = withSessionAffinityTransientAuthIDs(pickCtx, transient)
 		if !shadow && hasAccountSwitchCallback(options.Metadata) {
 			pickCtx = withBoundAuthReasonLookup(pickCtx, m.boundAuthSwitchReasonLookup(ctx, model, tried, now))
@@ -619,7 +833,18 @@ func (m *Manager) pickScheduledPool(ctx context.Context, providers []string, mod
 		now = time.Now()
 		picked, available, errPick = apply(all, now, state.compiled, state.selector, opts, false, nil)
 	} else {
+		// Acquire pool-wide in-flight admission before reserving or queuing per-account RPM slots
+		// so requests blocked on admission capacity do not hold or inflate RPM wait slots.
+		if state.policy.Admission.MaxInFlight > 0 {
+			state.releasePendingCapacity()
+			capRelease, errCap := m.acquireScheduledPool(ctx)
+			if errCap != nil {
+				return nil, nil, "", errCap
+			}
+			state.setPendingCapacity(capRelease)
+		}
 		waitDeadline := rpmLimiter.now().Add(state.policy.RateLimit.EffectiveMaxWait())
+		softAffinityTried := false
 		for {
 			all = collectAll()
 			now = time.Now()
@@ -646,6 +871,30 @@ func (m *Manager) pickScheduledPool(ctx context.Context, providers []string, mod
 			m.mu.RLock()
 			allHealthy, _, errAvailable := m.availableAuthsForSelectorSnapshot(ctx, state.selector, candidates, "mixed", model, now, true, true, opts.Headers)
 			transient := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, state.selector, candidates, model, now, opts.Headers)
+			activeSnapshot := maps.Clone(m.poolActive)
+			var earliestCooldownRecovery time.Time
+			if len(allHealthy) < len(candidates) {
+				healthySet := make(map[string]struct{}, len(allHealthy))
+				for _, h := range allHealthy {
+					if h != nil {
+						healthySet[h.ID] = struct{}{}
+					}
+				}
+				for _, c := range candidates {
+					if c == nil {
+						continue
+					}
+					if _, okHealthy := healthySet[c.ID]; okHealthy {
+						continue
+					}
+					checkModel := m.selectionModelForAuth(c, model)
+					if blocked, reason, next := isAuthBlockedForModelForRequest(ctx, c, checkModel, now, opts.Headers); blocked && reason != blockReasonDisabled && !next.IsZero() && next.After(now) {
+						if earliestCooldownRecovery.IsZero() || next.Before(earliestCooldownRecovery) {
+							earliestCooldownRecovery = next
+						}
+					}
+				}
+			}
 			m.mu.RUnlock()
 			if errAvailable != nil {
 				if affinity, ok := state.selector.(*SessionAffinitySelector); !ok || !affinity.rebindOnNever {
@@ -658,17 +907,56 @@ func (m *Manager) pickScheduledPool(ctx context.Context, providers []string, mod
 			var rpmReady []*Auth
 			rpmReady, rpmSaturated, _ = rpmLimiter.filterReady(allHealthy, rpmNow)
 
-			// Preserve strict rebind-on: never by waiting for the bound credential when it is RPM-capped.
+			// Resolve any existing session binding on an RPM-saturated healthy account.
+			boundSaturatedID := ""
 			strictBoundWaitID := ""
-			if affinity, ok := state.selector.(*SessionAffinitySelector); ok && affinity.rebindOnNever && len(rpmSaturated) > 0 {
+			if affinity, ok := state.selector.(*SessionAffinitySelector); ok && len(rpmSaturated) > 0 {
 				if boundID, okBound := affinity.boundAuthForContext(ctx, providers, model, opts); okBound {
 					if _, sat := rpmSaturated[boundID]; sat {
-						strictBoundWaitID = boundID
+						boundSaturatedID = boundID
+						if affinity.rebindOnNever {
+							strictBoundWaitID = boundID
+						}
 					}
 				}
 			}
 
-			if len(rpmReady) > 0 && strictBoundWaitID == "" {
+			// Soft affinity grace wait: when the bound account will regain RPM/pacing headroom
+			// within affinity-wait (e.g. 2-3s), wait briefly to preserve prompt cache instead
+			// of immediately thrashing to another account; on timeout, spill over cleanly.
+			var (
+				grantedID string
+				res       *poolRPMReservation
+				errWait   error
+			)
+			if len(rpmReady) > 0 && strictBoundWaitID == "" && boundSaturatedID != "" && !softAffinityTried {
+				softBudget := state.policy.RateLimit.EffectiveAffinityWait()
+				if rem := waitDeadline.Sub(rpmNow); rem < softBudget {
+					softBudget = rem
+				}
+				if softBudget > 0 && state.policy.RateLimit.MaxQueued > 0 {
+					if delay, okDelay := rpmLimiter.nextReadyDelay(boundSaturatedID, rpmNow); okDelay && delay > 0 && delay <= softBudget {
+						softAffinityTried = true
+						grantedID, res, errWait = rpmLimiter.waitWithOptions(ctx, []string{boundSaturatedID}, rpmNow.Add(softBudget), poolRPMWaitOptions{
+							preferredID:  boundSaturatedID,
+							strictPinned: true,
+						})
+						if errWait != nil {
+							if ctx.Err() != nil {
+								picked, available, errPick = nil, allHealthy, errWait
+								break
+							}
+							// Soft wait expired or queue filled; fall through to spill over to idle accounts.
+							continue
+						}
+						if grantedID == "" {
+							continue
+						}
+					}
+				}
+			}
+
+			if grantedID == "" && len(rpmReady) > 0 && strictBoundWaitID == "" {
 				var selectorInput []*Auth
 				if _, isAffinity := state.selector.(*SessionAffinitySelector); isAffinity {
 					selectorInput = rpmReady
@@ -676,6 +964,7 @@ func (m *Manager) pickScheduledPool(ctx context.Context, providers []string, mod
 					selectorInput = highestPriorityAuths(rpmReady)
 				}
 				pickCtx := selectorContextForAvailableAuths(planExcluded.withContext(ctx), state.selector, model)
+				pickCtx = withPoolTransportProvider(pickCtx, singleSchedulingProvider(providers, selectorInput))
 				pickCtx = withSessionAffinityTransientAuthIDs(pickCtx, mergeTransientAuthIDs(state.selector, transient, rpmSaturated))
 				if hasAccountSwitchCallback(opts.Metadata) {
 					pickCtx = withBoundAuthReasonLookup(pickCtx, m.boundAuthSwitchReasonLookup(ctx, model, tried, now))
@@ -699,17 +988,30 @@ func (m *Manager) pickScheduledPool(ctx context.Context, providers []string, mod
 				break
 			}
 
-			eligibleWaitIDs := priorityOrderedAuthIDs(allHealthy)
-			if strictBoundWaitID != "" {
-				eligibleWaitIDs = []string{strictBoundWaitID}
-			}
-			grantedID, res, errWait := rpmLimiter.wait(ctx, eligibleWaitIDs, waitDeadline)
-			if errWait != nil {
-				picked, available, errPick = nil, allHealthy, errWait
-				break
-			}
 			if grantedID == "" {
-				continue
+				singleProvider := singleSchedulingProvider(providers, allHealthy)
+				eligibleWaitIDs, tierPriority := orderedWaitAuthIDs(ctx, allHealthy, boundSaturatedID, singleProvider, rpmLimiter, rpmNow, activeSnapshot)
+				waitOpts := poolRPMWaitOptions{
+					tierPriority: tierPriority,
+					preferredID:  boundSaturatedID,
+				}
+				if strictBoundWaitID != "" {
+					eligibleWaitIDs = []string{strictBoundWaitID}
+					waitOpts = poolRPMWaitOptions{
+						preferredID:  strictBoundWaitID,
+						strictPinned: true,
+					}
+				} else if !earliestCooldownRecovery.IsZero() && earliestCooldownRecovery.After(now) {
+					waitOpts.recheckAt = rpmNow.Add(earliestCooldownRecovery.Sub(now))
+				}
+				grantedID, res, errWait = rpmLimiter.waitWithOptions(ctx, eligibleWaitIDs, waitDeadline, waitOpts)
+				if errWait != nil {
+					picked, available, errPick = nil, allHealthy, errWait
+					break
+				}
+				if grantedID == "" {
+					continue
+				}
 			}
 			now = time.Now()
 			var granted *Auth
@@ -736,6 +1038,7 @@ func (m *Manager) pickScheduledPool(ctx context.Context, providers []string, mod
 				continue
 			}
 			pickCtx := selectorContextForAvailableAuths(planExcluded.withContext(ctx), state.selector, model)
+			pickCtx = withPoolTransportProvider(pickCtx, singleSchedulingProvider(providers, []*Auth{granted}))
 			pickCtx = withSessionAffinityTransientAuthIDs(pickCtx, mergeTransientAuthIDs(state.selector, transient, rpmSaturated))
 			if hasAccountSwitchCallback(opts.Metadata) {
 				pickCtx = withBoundAuthReasonLookup(pickCtx, m.boundAuthSwitchReasonLookup(ctx, model, tried, now))
@@ -809,16 +1112,19 @@ func (m *Manager) pickScheduledPool(ctx context.Context, providers []string, mod
 	}
 	if errPick != nil {
 		state.refundPendingRPM()
+		state.releasePendingCapacity()
 		return nil, nil, "", errPick
 	}
 	if picked == nil {
 		state.refundPendingRPM()
+		state.releasePendingCapacity()
 		return nil, nil, "", poolNoCandidateError(ctx, pinned)
 	}
 	provider := executorKeyFromAuth(picked)
 	target, ok := m.Executor(provider)
 	if !ok {
 		state.refundPendingRPM()
+		state.releasePendingCapacity()
 		return nil, nil, "", &poolError{"pool_adapter_unsupported", http.StatusNotImplemented}
 	}
 	return picked, target, provider, nil
@@ -843,49 +1149,164 @@ type poolQuotaSelector struct {
 	policy   config.PoolSelectionPolicy
 }
 
+const (
+	// poolQuotaTopBandWidth groups healthy accounts within 5 percentage points of
+	// the top dual-window score so load spreads instead of hammering one account.
+	poolQuotaTopBandWidth = 0.05
+)
+
 func (s *poolQuotaSelector) Pick(ctx context.Context, provider, model string, opts executor.Options, auths []*Auth) (*Auth, error) {
-	best, complete := poolQuotaCandidates(highestPriorityAuths(auths), s.policy, time.Now())
-	if !complete {
+	best, _ := poolQuotaCandidates(highestPriorityAuths(auths), s.policy, time.Now())
+	if len(best) == 0 {
 		best = auths
 	}
 	return s.fallback.Pick(ctx, provider, model, opts, best)
 }
 
-// Unknown, stale, scoped or expired-unconfirmed signals never rank as full quota.
+// poolQuotaCandidates ranks credentials using dual-window headroom (5h short window
+// + 7d weekly window + expiring-unused bonus), soft-limit protection, and a 5% top
+// band so healthy peers spread load evenly. Unsupported providers, invalid/non-finite
+// signals, or zero fresh candidates fall back conservatively (complete=false). When a
+// supported pool has partial freshness, soft-limited accounts stay protected while
+// stale/unobserved accounts remain eligible to rotate in and refresh their snapshots.
 func poolQuotaCandidates(auths []*Auth, policy config.PoolSelectionPolicy, now time.Time) ([]*Auth, bool) {
+	if len(auths) == 0 {
+		return auths, false
+	}
 	maxAge, _ := time.ParseDuration(policy.MaxQuotaAge)
-	bestBucket := -1
-	best := []*Auth{}
+	softLimit := policy.SoftLimitPercent / 100
+	if softLimit <= 0 || softLimit > 1 {
+		softLimit = 0.9
+	}
+
+	type evaluated struct {
+		auth        *Auth
+		softLimited bool
+		score       float64
+	}
+	fresh := make([]evaluated, 0, len(auths))
+	staleSupported := make([]*Auth, 0)
+	allFresh := true
+
 	for _, a := range auths {
-		if !ProviderSupportsQuotaObservation(a.Provider) || a.Quota.ObservedAt.IsZero() || a.Quota.ObservedAt.After(now) || now.Sub(a.Quota.ObservedAt) > maxAge {
+		if a == nil || !ProviderSupportsQuotaObservation(a.Provider) {
 			return auths, false
 		}
+		if a.Quota.ObservedAt.IsZero() || a.Quota.ObservedAt.After(now) || (maxAge > 0 && now.Sub(a.Quota.ObservedAt) > maxAge) {
+			allFresh = false
+			staleSupported = append(staleSupported, a)
+			continue
+		}
 		windows := ParseQuotaWindows(a.Provider, a.Quota)
-		remaining, known := 1.0, false
+		var (
+			hasLong      bool
+			hasShort     bool
+			shortExpired bool
+			longRem      = 1.0
+			shortRem     = 1.0
+			perishLong   = 0.0
+			softLim      bool
+			validWin     bool
+			expiredAll   = true
+		)
 		for _, w := range windows {
 			if w.Scope != "" {
 				continue
 			}
-			if !w.HasUsed || w.Expired(now) || math.IsNaN(w.UsedFraction) || math.IsInf(w.UsedFraction, 0) || w.UsedFraction < 0 || w.UsedFraction > 1 {
+			if !w.HasUsed || math.IsNaN(w.UsedFraction) || math.IsInf(w.UsedFraction, 0) || w.UsedFraction < 0 || w.UsedFraction > 1 {
 				return auths, false
 			}
-			known = true
-			remaining = min(remaining, 1-w.UsedFraction)
+			validWin = true
+			isLong := w.Duration > quotaShadowShortWindowCutoff
+			if w.Expired(now) {
+				if !isLong {
+					shortExpired = true
+				}
+				continue
+			}
+			expiredAll = false
+			rem := clampUnit(1 - w.UsedFraction)
+			if isQuotaWindowRejected(w.Status) {
+				rem = 0
+				softLim = true
+			}
+			if rem <= 1-softLimit+1e-9 {
+				softLim = true
+			}
+			if isLong {
+				hasLong = true
+				longRem = min(longRem, rem)
+				if p := w.PerishAtFullPace(now); p > perishLong {
+					perishLong = p
+				}
+			} else {
+				hasShort = true
+				shortRem = min(shortRem, rem)
+			}
 		}
-		if !known {
-			return auths, false
+		if !validWin || expiredAll {
+			allFresh = false
+			staleSupported = append(staleSupported, a)
+			continue
 		}
-		bucket := int(remaining * 100)
-		if remaining > 1-policy.SoftLimitPercent/100 {
-			bucket += 1000
+		if !hasLong {
+			longRem = shortRem
 		}
-		if bucket > bestBucket {
-			bestBucket, best = bucket, []*Auth{a}
-		} else if bucket == bestBucket {
-			best = append(best, a)
+		if !hasShort {
+			if shortExpired && hasLong {
+				// Short 5h window rolled over inside a fresh active 7d snapshot.
+				shortRem = 1.0
+			} else {
+				shortRem = longRem
+			}
+		}
+		// Weighted dual-window score: 60% weekly headroom + 40% short-window headroom
+		// + 25% expiring-unused bonus to spend paid quota before reset.
+		score := 0.60*longRem + 0.40*shortRem + 0.25*perishLong
+		fresh = append(fresh, evaluated{auth: a, softLimited: softLim, score: score})
+	}
+
+	if len(fresh) == 0 {
+		return auths, false
+	}
+
+	maxNormal := math.Inf(-1)
+	maxSoft := math.Inf(-1)
+	for _, item := range fresh {
+		if !item.softLimited {
+			if item.score > maxNormal {
+				maxNormal = item.score
+			}
+		} else if item.score > maxSoft {
+			maxSoft = item.score
 		}
 	}
-	return best, len(auths) > 0
+
+	bestNormal := make([]*Auth, 0, len(fresh))
+	bestSoft := make([]*Auth, 0, len(fresh))
+	for _, item := range fresh {
+		if !item.softLimited {
+			if item.score >= maxNormal-poolQuotaTopBandWidth-1e-9 {
+				bestNormal = append(bestNormal, item.auth)
+			}
+		} else if item.score >= maxSoft-poolQuotaTopBandWidth-1e-9 {
+			bestSoft = append(bestSoft, item.auth)
+		}
+	}
+
+	if len(bestNormal) > 0 {
+		if len(staleSupported) > 0 {
+			combined := make([]*Auth, 0, len(bestNormal)+len(staleSupported))
+			combined = append(combined, bestNormal...)
+			combined = append(combined, staleSupported...)
+			return combined, false
+		}
+		return bestNormal, allFresh
+	}
+	if len(staleSupported) > 0 {
+		return staleSupported, false
+	}
+	return bestSoft, allFresh
 }
 
 // LegacyPoolPolicy freezes effective inherited values for an explicit migration.

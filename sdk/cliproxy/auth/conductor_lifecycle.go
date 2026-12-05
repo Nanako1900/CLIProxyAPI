@@ -286,6 +286,9 @@ func (m *Manager) Register(ctx context.Context, auth *Auth) (*Auth, error) {
 	}
 	m.mu.Unlock()
 	releaseMutation()
+	if !authClone.Disabled && !authClone.Unavailable {
+		m.notifyPoolRPMTopologyChange(authClone.AccountPoolID())
+	}
 	if !shouldDeferAPIKeyModelAliasRebuild(ctx) {
 		m.rebuildAPIKeyModelAliasFromRuntimeConfig()
 	}
@@ -872,6 +875,9 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	forgetEpoch := authClone.RegistrationEpoch
 	forgetGen := authClone.Generation
 	m.mu.Unlock()
+	if !authClone.Disabled && !authClone.Unavailable && (existingBeforeSave.Disabled || existingBeforeSave.Unavailable || existingBeforeSave.AccountPoolID() != authClone.AccountPoolID()) {
+		m.notifyPoolRPMTopologyChange(authClone.AccountPoolID())
+	}
 	_ = schedulerSnapshot
 	// Refresh publishes all projections after committing its result. A plan changed
 	// by preparation or a local credential edit must update the catalog too.

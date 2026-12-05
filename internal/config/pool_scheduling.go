@@ -34,16 +34,30 @@ type PoolPolicy struct {
 	UnlistedMembers string              `yaml:"unlisted-members" json:"unlisted-members"`
 }
 
-// PoolRateLimitPolicy enforces a per-account 60-second sliding-window RPM limit and wait queue.
+// PoolRateLimitPolicy enforces a per-account 60-second sliding-window RPM limit,
+// optional GCRA burst smoothing, short session-affinity wait, and a fair wait queue.
 type PoolRateLimitPolicy struct {
 	PerAccountRPM int    `yaml:"per-account-rpm" json:"per-account-rpm"`
+	Burst         int    `yaml:"burst,omitempty" json:"burst,omitempty"`
 	MaxQueued     int    `yaml:"max-queued" json:"max-queued"`
 	MaxWait       string `yaml:"max-wait,omitempty" json:"max-wait,omitempty"`
+	AffinityWait  string `yaml:"affinity-wait,omitempty" json:"affinity-wait,omitempty"`
 }
 
 // Enabled reports whether per-account RPM rate limiting is active for this policy.
 func (r PoolRateLimitPolicy) Enabled() bool {
 	return r.PerAccountRPM > 0
+}
+
+// EffectiveBurst returns the active GCRA burst cap (0 disables pacing smoothing).
+func (r PoolRateLimitPolicy) EffectiveBurst() int {
+	if !r.Enabled() || r.Burst <= 0 {
+		return 0
+	}
+	if r.Burst > r.PerAccountRPM {
+		return r.PerAccountRPM
+	}
+	return r.Burst
 }
 
 // EffectiveMaxWait returns the parsed queue wait ceiling, or zero when unset/invalid.
@@ -52,6 +66,19 @@ func (r PoolRateLimitPolicy) EffectiveMaxWait() time.Duration {
 		return 0
 	}
 	wait, err := time.ParseDuration(r.MaxWait)
+	if err != nil || wait < 0 {
+		return 0
+	}
+	return wait
+}
+
+// EffectiveAffinityWait returns the short grace period to wait for a session's bound
+// account to regain RPM headroom before spilling over to an idle sibling account.
+func (r PoolRateLimitPolicy) EffectiveAffinityWait() time.Duration {
+	if r.AffinityWait == "" {
+		return 0
+	}
+	wait, err := time.ParseDuration(r.AffinityWait)
 	if err != nil || wait < 0 {
 		return 0
 	}
@@ -169,13 +196,22 @@ func (p PoolPolicy) Validate() error {
 		return fmt.Errorf("invalid admission policy")
 	}
 	rl := p.RateLimit
-	if rl.PerAccountRPM < 0 || rl.PerAccountRPM > 100000 || rl.MaxQueued < 0 || rl.MaxQueued > 10000 {
+	if rl.PerAccountRPM < 0 || rl.PerAccountRPM > 100000 || rl.Burst < 0 || rl.Burst > 100000 || rl.MaxQueued < 0 || rl.MaxQueued > 10000 {
 		return fmt.Errorf("invalid rate-limit policy")
+	}
+	if rl.Burst > 0 && (rl.PerAccountRPM <= 0 || rl.Burst > rl.PerAccountRPM) {
+		return fmt.Errorf("rate-limit.burst must be between 1 and rate-limit.per-account-rpm")
 	}
 	if rl.MaxWait != "" {
 		maxWait, errMaxWait := time.ParseDuration(rl.MaxWait)
 		if errMaxWait != nil || maxWait < 0 || maxWait > 5*time.Minute {
 			return fmt.Errorf("invalid rate-limit.max-wait")
+		}
+	}
+	if rl.AffinityWait != "" {
+		affinityWait, errAffWait := time.ParseDuration(rl.AffinityWait)
+		if errAffWait != nil || affinityWait < 0 || affinityWait > 30*time.Second {
+			return fmt.Errorf("invalid rate-limit.affinity-wait")
 		}
 	}
 	if p.RulePreset == PoolRulePresetGPTRPMGuard && rl.PerAccountRPM <= 0 {
