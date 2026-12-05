@@ -18,6 +18,7 @@ const (
 )
 
 type claudeOAuthProfileFetcher func(context.Context, *cliproxyauth.Auth, string) (*claudeauth.OAuthProfile, error)
+type claudeOAuthTokenRefresher func(context.Context, *cliproxyauth.Auth, string) (*claudeauth.ClaudeTokenData, error)
 
 func (e *ClaudeExecutor) ShouldPrepareRequestAuth(auth *cliproxyauth.Auth) bool {
 	apiKey, _ := claudeCreds(auth)
@@ -124,6 +125,7 @@ func (e *ClaudeExecutor) PrepareRequestAuth(ctx context.Context, auth *cliproxya
 	}
 	var data claudeauth.ClaudeTokenData
 	profile.ApplyTo(&data)
+	syncClaudePlanMetadata(auth, data.OrganizationType, data.RateLimitTier, true)
 	data.ApplyProfileMetadata(&auth.Metadata)
 	claudeauth.StoreMetadataString(&auth.Metadata, claudeAccountProfileCheckedAtKey, time.Now().UTC().Format(time.RFC3339))
 	return auth, nil
@@ -160,8 +162,7 @@ func (e *ClaudeExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (
 	if refreshToken == "" {
 		return auth, nil
 	}
-	svc := claudeauth.NewClaudeAuthWithProxyURL(e.cfg, auth.ProxyURL)
-	td, err := svc.RefreshTokensWithRetry(ctx, refreshToken, 3)
+	td, err := e.refreshClaudeTokens(ctx, auth, refreshToken)
 	if err != nil {
 		return nil, err
 	}
@@ -170,9 +171,104 @@ func (e *ClaudeExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (
 	claudeauth.StoreMetadataString(&auth.Metadata, "refresh_token", td.RefreshToken)
 	// Profile fields are optional when token rotation succeeds but the follow-up
 	// profile lookup fails. A confirmed identity switch must drop its old entitlement.
+	syncClaudePlanMetadata(auth, td.OrganizationType, td.RateLimitTier, td.ProfileResolved)
 	td.ApplyProfileMetadata(&auth.Metadata)
 	claudeauth.StoreMetadataValue(&auth.Metadata, "expired", td.Expire)
 	claudeauth.StoreMetadataValue(&auth.Metadata, "type", "claude")
 	claudeauth.StoreMetadataValue(&auth.Metadata, "last_refresh", time.Now().Format(time.RFC3339))
 	return auth, nil
+}
+
+func (e *ClaudeExecutor) refreshClaudeTokens(ctx context.Context, auth *cliproxyauth.Auth, refreshToken string) (*claudeauth.ClaudeTokenData, error) {
+	if e != nil && e.oauthTokenRefresher != nil {
+		return e.oauthTokenRefresher(ctx, auth, refreshToken)
+	}
+	svc := claudeauth.NewClaudeAuthWithProxyURL(e.cfg, auth.ProxyURL)
+	return svc.RefreshTokensWithRetry(ctx, refreshToken, 3)
+}
+
+func syncClaudePlanMetadata(auth *cliproxyauth.Auth, orgType, rateLimitTier string, authoritative bool) {
+	if auth == nil {
+		return
+	}
+	orgType = strings.TrimSpace(orgType)
+	rateLimitTier = strings.TrimSpace(rateLimitTier)
+	if authoritative {
+		claudeauth.SyncMetadataString(&auth.Metadata, "organization_type", orgType)
+		claudeauth.SyncMetadataString(&auth.Metadata, "rate_limit_tier", rateLimitTier)
+		syncClaudePlanAttributes(auth, orgType, rateLimitTier, true, false)
+		syncClaudeStoragePlanMetadata(auth, orgType, rateLimitTier, true, false)
+		return
+	}
+
+	prevOrgType := strings.TrimSpace(claudeauth.ReadMetadataString(&auth.Metadata, "organization_type"))
+	clearStaleTier := orgType != "" && prevOrgType != "" && orgType != prevOrgType && rateLimitTier == ""
+	if orgType != "" {
+		claudeauth.StoreMetadataString(&auth.Metadata, "organization_type", orgType)
+	}
+	if rateLimitTier != "" {
+		claudeauth.StoreMetadataString(&auth.Metadata, "rate_limit_tier", rateLimitTier)
+	} else if clearStaleTier {
+		claudeauth.DeleteMetadataKey(&auth.Metadata, "rate_limit_tier")
+	}
+	syncClaudePlanAttributes(auth, orgType, rateLimitTier, false, clearStaleTier)
+	syncClaudeStoragePlanMetadata(auth, orgType, rateLimitTier, false, clearStaleTier)
+}
+
+func syncClaudePlanAttributes(auth *cliproxyauth.Auth, orgType, rateLimitTier string, authoritative, clearStaleTier bool) {
+	if auth == nil || len(auth.Attributes) == 0 {
+		return
+	}
+	if _, hasOrg := auth.Attributes["organization_type"]; hasOrg {
+		if authoritative {
+			if orgType != "" {
+				auth.Attributes["organization_type"] = orgType
+			} else {
+				delete(auth.Attributes, "organization_type")
+			}
+		} else if orgType != "" {
+			auth.Attributes["organization_type"] = orgType
+		}
+	}
+	if _, hasTier := auth.Attributes["rate_limit_tier"]; hasTier {
+		if authoritative {
+			if rateLimitTier != "" {
+				auth.Attributes["rate_limit_tier"] = rateLimitTier
+			} else {
+				delete(auth.Attributes, "rate_limit_tier")
+			}
+		} else if rateLimitTier != "" {
+			auth.Attributes["rate_limit_tier"] = rateLimitTier
+		} else if clearStaleTier {
+			delete(auth.Attributes, "rate_limit_tier")
+		}
+	}
+}
+
+func syncClaudeStoragePlanMetadata(auth *cliproxyauth.Auth, orgType, rateLimitTier string, authoritative, clearStaleTier bool) {
+	if auth == nil {
+		return
+	}
+	storage, ok := auth.Storage.(*claudeauth.ClaudeTokenStorage)
+	if !ok || storage == nil {
+		return
+	}
+	if !authoritative && orgType == "" && rateLimitTier == "" && !clearStaleTier {
+		return
+	}
+	cloned := *storage
+	if authoritative {
+		cloned.OrganizationType = orgType
+		cloned.RateLimitTier = rateLimitTier
+	} else {
+		if orgType != "" {
+			cloned.OrganizationType = orgType
+		}
+		if rateLimitTier != "" {
+			cloned.RateLimitTier = rateLimitTier
+		} else if clearStaleTier {
+			cloned.RateLimitTier = ""
+		}
+	}
+	auth.Storage = &cloned
 }

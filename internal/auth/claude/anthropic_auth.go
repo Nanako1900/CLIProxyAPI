@@ -16,6 +16,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude/seat"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/sync/singleflight"
 )
@@ -64,6 +65,23 @@ func (e *refreshHTTPError) Error() string {
 
 func (e *refreshHTTPError) Retryable() bool {
 	return e != nil && e.retryable
+}
+
+func (e *refreshHTTPError) StatusCode() int {
+	if e == nil {
+		return 0
+	}
+	return e.status
+}
+
+func (e *refreshHTTPError) ErrorCode() string {
+	if e == nil {
+		return ""
+	}
+	if e.status == http.StatusBadRequest && cliproxyauth.IsClaudeAccountOnHoldOAuthBody(e.message) {
+		return cliproxyauth.ClaudeAccountOnHoldErrorCode
+	}
+	return ""
 }
 
 func resetClaudeRefreshState() {
@@ -141,8 +159,10 @@ type tokenResponse struct {
 	TokenType    string `json:"token_type"`
 	ExpiresIn    int    `json:"expires_in"`
 	Organization struct {
-		UUID string `json:"uuid"`
-		Name string `json:"name"`
+		UUID             string `json:"uuid"`
+		Name             string `json:"name"`
+		OrganizationType string `json:"organization_type"`
+		RateLimitTier    string `json:"rate_limit_tier"`
 	} `json:"organization"`
 	Account struct {
 		UUID         string `json:"uuid"`
@@ -171,9 +191,10 @@ type OAuthProfile struct {
 		HasClaudePro *bool  `json:"has_claude_pro"`
 	} `json:"account"`
 	Organization struct {
-		UUID string `json:"uuid"`
-		Name string `json:"name"`
-		Type string `json:"organization_type"`
+		UUID             string `json:"uuid"`
+		Name             string `json:"name"`
+		OrganizationType string `json:"organization_type"`
+		RateLimitTier    string `json:"rate_limit_tier"`
 		// An unexpected field type invalidates the seat, not the entire profile.
 		SeatTier any `json:"seat_tier"`
 	} `json:"organization"`
@@ -182,7 +203,7 @@ type OAuthProfile struct {
 // SubscriptionPlan returns an entitlement signal, never the organization's display name.
 // An absent profile field is distinct from explicitly losing subscription access.
 func (p *OAuthProfile) SubscriptionPlan() string {
-	plan := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(p.Organization.Type)), "claude_")
+	plan := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(p.Organization.OrganizationType)), "claude_")
 	switch plan {
 	case "pro", "max", "ultra", "team", "enterprise", "free":
 		return plan
@@ -211,6 +232,11 @@ func (p *OAuthProfile) ApplyTo(data *ClaudeTokenData) {
 	data.SeatTier = &tier
 	if account != "" {
 		data.AccountUUID = account
+		// Treat a successful profile lookup as authoritative for both plan fields
+		// so a field omitted by profile is never mixed with a value from tokenResp.
+		data.ProfileResolved = true
+		data.OrganizationType = strings.TrimSpace(p.Organization.OrganizationType)
+		data.RateLimitTier = strings.TrimSpace(p.Organization.RateLimitTier)
 	}
 	if org != "" {
 		data.OrganizationUUID = org
@@ -518,6 +544,8 @@ func (o *ClaudeAuth) ExchangeCodeForTokens(ctx context.Context, code, state stri
 		AccountUUID:      tokenResp.Account.UUID,
 		OrganizationUUID: tokenResp.Organization.UUID,
 		OrganizationName: tokenResp.Organization.Name,
+		OrganizationType: strings.TrimSpace(tokenResp.Organization.OrganizationType),
+		RateLimitTier:    strings.TrimSpace(tokenResp.Organization.RateLimitTier),
 		Expire:           time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339),
 	}
 
@@ -650,8 +678,12 @@ func (o *ClaudeAuth) refreshTokensSingleFlight(ctx context.Context, refreshToken
 	tokenData := &ClaudeTokenData{
 		AccessToken:      tokenResp.AccessToken,
 		RefreshToken:     tokenResp.RefreshToken,
+		Email:            strings.TrimSpace(tokenResp.Account.EmailAddress),
 		AccountUUID:      strings.TrimSpace(tokenResp.Account.UUID),
 		OrganizationUUID: strings.TrimSpace(tokenResp.Organization.UUID),
+		OrganizationName: strings.TrimSpace(tokenResp.Organization.Name),
+		OrganizationType: strings.TrimSpace(tokenResp.Organization.OrganizationType),
+		RateLimitTier:    strings.TrimSpace(tokenResp.Organization.RateLimitTier),
 		Expire:           time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339),
 	}
 	profile, errProfile := o.FetchOAuthProfile(ctx, tokenResp.AccessToken)
@@ -686,6 +718,8 @@ func (o *ClaudeAuth) CreateTokenStorage(bundle *ClaudeAuthBundle) *ClaudeTokenSt
 		OrganizationUUID: bundle.TokenData.OrganizationUUID,
 		OrganizationName: bundle.TokenData.OrganizationName,
 		PlanType:         bundle.TokenData.PlanType,
+		OrganizationType: strings.TrimSpace(bundle.TokenData.OrganizationType),
+		RateLimitTier:    strings.TrimSpace(bundle.TokenData.RateLimitTier),
 		DeviceIDs:        append([]string(nil), bundle.DeviceIDs...),
 		Expire:           bundle.TokenData.Expire,
 	}
@@ -758,6 +792,7 @@ func (o *ClaudeAuth) UpdateTokenStorage(storage *ClaudeTokenStorage, tokenData *
 	for key, value := range map[string]string{
 		"account_uuid": storage.AccountUUID, "organization_uuid": storage.OrganizationUUID,
 		"email": storage.Email, "organization_name": storage.OrganizationName, "plan_type": storage.PlanType,
+		"organization_type": storage.OrganizationType, "rate_limit_tier": storage.RateLimitTier,
 	} {
 		if _, ok := storage.Metadata[key]; !ok && value != "" {
 			storage.Metadata[key] = value
@@ -773,5 +808,7 @@ func (o *ClaudeAuth) UpdateTokenStorage(storage *ClaudeTokenStorage, tokenData *
 	storage.OrganizationUUID, _ = storage.Metadata["organization_uuid"].(string)
 	storage.OrganizationName, _ = storage.Metadata["organization_name"].(string)
 	storage.PlanType, _ = storage.Metadata["plan_type"].(string)
+	storage.OrganizationType, _ = storage.Metadata["organization_type"].(string)
+	storage.RateLimitTier, _ = storage.Metadata["rate_limit_tier"].(string)
 	storage.Expire = tokenData.Expire
 }

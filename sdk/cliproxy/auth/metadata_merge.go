@@ -70,6 +70,13 @@ func MergeExistingAuthMetadata(target *Auth, existingMap map[string]any) {
 				continue
 			}
 		}
+		if strings.EqualFold(strings.TrimSpace(target.Provider), "claude") {
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "organization_type", "rate_limit_tier":
+				// These describe the current upstream OAuth plan, not operator policy.
+				continue
+			}
+		}
 		if strings.EqualFold(strings.TrimSpace(k), "portal") && targetHadOAuthProvider {
 			continue
 		}
@@ -162,6 +169,7 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 		merged.Disabled = true
 		merged.Status = StatusDisabled
 		merged.Metadata["disabled"] = true
+		preserveClaudeAccountOnHoldMetadata(current, merged)
 	} else {
 		merged.Disabled = false
 		if merged.Status == StatusDisabled {
@@ -169,24 +177,35 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 		}
 		merged.Metadata["disabled"] = false
 
+		now := time.Now()
+		hasActiveCredentialQuota := current.Quota.Exceeded && current.Quota.Reason == "credential_quota" && current.Quota.NextRecoverAt.After(now) && !devinQuotaObservationRestored(merged, current, now)
+		hasActiveCooldown := current.Unavailable && current.NextRetryAfter.After(now)
+		if baseDisabled && !hasNewConcurrentError && !hasActiveCredentialQuota && !hasActiveCooldown {
+			clearClaudeAccountOnHoldMetadata(merged)
+		}
+
 		if hasNewConcurrentError {
 			// A new error occurred concurrently (e.g. 503, 429, timeout). Preserve it.
 			merged.LastError = current.LastError
 			merged.Status = current.Status
 			merged.Unavailable = current.Unavailable
 			merged.StatusMessage = current.StatusMessage
-		} else if current.Quota.Exceeded && current.Quota.Reason == "credential_quota" && current.Quota.NextRecoverAt.After(time.Now()) && !devinQuotaObservationRestored(merged, current, time.Now()) {
+			preserveClaudeAccountOnHoldMetadata(current, merged)
+		} else if hasActiveCredentialQuota {
 			// Preserve active credential quota
 			merged.Unavailable = current.Unavailable
 			merged.Status = current.Status
 			merged.StatusMessage = current.StatusMessage
-		} else if current.Unavailable && current.NextRetryAfter.After(time.Now()) {
+			preserveClaudeAccountOnHoldMetadata(current, merged)
+		} else if hasActiveCooldown {
 			// Preserve active cooldown
 			merged.Unavailable = current.Unavailable
 			merged.Status = current.Status
 			merged.StatusMessage = current.StatusMessage
-		} else if (updated.Status == StatusActive || updated.Status == "") && (!merged.RequiresSignIn || merged.HasValidAccessToken(time.Now())) && (merged.RejectedAccessToken == "" || authAccessToken(merged) != merged.RejectedAccessToken) {
+			preserveClaudeAccountOnHoldMetadata(current, merged)
+		} else if (updated.Status == StatusActive || updated.Status == "" || (baseDisabled && !currentDisabled && updated.Status == StatusDisabled)) && (!merged.RequiresSignIn || merged.HasValidAccessToken(now)) && (merged.RejectedAccessToken == "" || authAccessToken(merged) != merged.RejectedAccessToken) {
 			// Successful refresh clears previous auth error and restores active
+			clearClaudeAccountOnHoldMetadata(merged)
 			merged.Status = StatusActive
 			merged.Unavailable = false
 			merged.StatusMessage = ""
@@ -249,6 +268,22 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 	}
 
 	return merged
+}
+
+// preserveClaudeAccountOnHoldMetadata restores the persisted account_on_hold
+// disabled_reason marker from current into target while disabled or cooling.
+func preserveClaudeAccountOnHoldMetadata(current, target *Auth) {
+	if current == nil || len(current.Metadata) == 0 || target == nil {
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(authMetadataString(current, claudeAccountOnHoldDisabledReasonKey)), claudeAccountOnHoldDisabledReason) {
+		if target.Metadata == nil {
+			target.Metadata = make(map[string]any)
+		}
+		if val, exists := current.Metadata[claudeAccountOnHoldDisabledReasonKey]; exists {
+			target.Metadata[claudeAccountOnHoldDisabledReasonKey] = cloneMetadataValue(val)
+		}
+	}
 }
 
 func mergeAuthContent(base, current, updated *Auth) *Auth {
