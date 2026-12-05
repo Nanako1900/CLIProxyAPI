@@ -20,7 +20,14 @@ pool definitions, client grants, account assignment and protocol base URLs.
 `account-pools-polish.patch` updates all seven locales for the tabbed pool
 workspace, modal editors, source-aware account list and guarded deletion. The
 overlay verifies assignment readback before reporting success.
-`quota-shadow.patch` adds the Quota shadow navigation, route and seven locales.
+`quota-shadow.patch` adds the legacy Quota shadow route and seven locales.
+`pool-scheduling.patch` consolidates pool scheduling, routing and experiments into
+one workspace, preserves same-route query navigation in the upstream transition
+component, and translates the new controls in all seven locales. The overlay
+uses per-pool ETags and idempotent publication/readback, keeps live and candidate
+drafts separate, and exposes backend explanations and rollback.
+See [implementation and local verification](../../docs/pool-scheduling-implementation_CN.md)
+for supported storage, rollout constraints and remaining design work.
 See [Quota shadow](quota-shadow.md) for configuration, runtime statistics,
 the review fixes, and verification steps.
 `user-agents.patch` moves identity editing into a dedicated **UA control panel**

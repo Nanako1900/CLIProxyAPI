@@ -179,6 +179,7 @@ func (m *Manager) setConfigSnapshotLocked(cfg *internalconfig.Config) bool {
 	}
 	m.mu.Lock()
 	m.reconcilePoolSelectorsLocked(previousCfg, cfg)
+	m.reconcilePoolRuntimesLocked(cfg)
 	m.runtimeConfig.Store(cfg)
 	m.mu.Unlock()
 	clearedCooldowns := m.clearDisabledCooldownStates(cfg)
@@ -2405,6 +2406,7 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 	}
 	if authSnapshot != nil {
 		m.observeQuotaShadowResult(ctx, result, authSnapshot, now)
+		m.recordScheduledPoolResult(ctx, result, now)
 	}
 	if authSnapshot != nil && cooldownStateChanged {
 		m.persistCooldownStates(context.Background())
@@ -2445,6 +2447,10 @@ func (m *Manager) updateSessionAffinity(ctx context.Context, result Result) {
 		return
 	}
 	sel := m.selectorForContext(ctx)
+	if affinity, ok := sel.(interface{ OnResultContext(context.Context, Result) }); ok {
+		affinity.OnResultContext(ctx, result)
+		return
+	}
 	if affinity, ok := sel.(interface {
 		OnResult(Result)
 	}); ok && affinity != nil {

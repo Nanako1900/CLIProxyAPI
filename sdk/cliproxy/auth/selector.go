@@ -54,12 +54,16 @@ type WeightedRoundRobinSelector struct {
 // UnwrapWeightedRoundRobinSelector extracts the underlying *WeightedRoundRobinSelector
 // from a bare selector or a SessionAffinitySelector wrapper.
 func UnwrapWeightedRoundRobinSelector(selector Selector) *WeightedRoundRobinSelector {
-	if weighted, ok := selector.(*WeightedRoundRobinSelector); ok {
-		return weighted
-	}
-	if affinity, ok := selector.(*SessionAffinitySelector); ok && affinity != nil {
-		if weighted, okFallback := affinity.fallback.(*WeightedRoundRobinSelector); okFallback {
-			return weighted
+	switch current := selector.(type) {
+	case *WeightedRoundRobinSelector:
+		return current
+	case *SessionAffinitySelector:
+		if current != nil {
+			return UnwrapWeightedRoundRobinSelector(current.fallback)
+		}
+	case *poolQuotaSelector:
+		if current != nil {
+			return UnwrapWeightedRoundRobinSelector(current.fallback)
 		}
 	}
 	return nil
@@ -74,7 +78,7 @@ type smoothWeightedState struct {
 type weightedSelectorStateModelKey struct{}
 
 func withWeightedSelectorStateModel(ctx context.Context, selector Selector, routeModel string) context.Context {
-	if _, ok := selector.(*WeightedRoundRobinSelector); !ok || strings.TrimSpace(routeModel) == "" {
+	if UnwrapWeightedRoundRobinSelector(selector) == nil || strings.TrimSpace(routeModel) == "" {
 		return ctx
 	}
 	return context.WithValue(ctx, weightedSelectorStateModelKey{}, routeModel)
@@ -799,6 +803,9 @@ func claudeCooldownMetadataForAuths(ctx context.Context, auths []*Auth, modelFor
 }
 
 func authPriority(auth *Auth) int {
+	if auth != nil && auth.poolPolicyApplied {
+		return auth.poolPriority
+	}
 	if auth == nil || auth.Attributes == nil {
 		return 0
 	}
@@ -816,6 +823,9 @@ func authPriority(auth *Auth) int {
 func authWeight(auth *Auth) int64 {
 	if auth == nil {
 		return credentialweight.Default
+	}
+	if auth.poolPolicyApplied {
+		return auth.poolWeight
 	}
 	if rawWeight, ok := auth.Attributes[AttributeWeight]; ok && strings.TrimSpace(rawWeight) != "" {
 		weight, errParse := credentialweight.ParseString(rawWeight)
@@ -1817,7 +1827,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	fallbackAuths := highestPriorityAuths(available)
 
 	modelKey := canonicalModelKey(model)
-	cacheKey := provider + "::" + primaryID + "::" + modelKey
+	cacheKey := poolAffinityKey(ctx, provider, primaryID, modelKey)
 	isFork := false
 	if opts.Metadata != nil {
 		if forkFlag, ok := opts.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool); ok && forkFlag {
@@ -1827,7 +1837,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	isSubagent := !isFork && isSubagentSession(primaryID, fallbackID)
 	fallbackKey := ""
 	if fallbackID != "" && fallbackID != primaryID {
-		fallbackKey = provider + "::" + fallbackID + "::" + modelKey
+		fallbackKey = poolAffinityKey(ctx, provider, fallbackID, modelKey)
 	}
 	bind := func(authID string, recordSelection bool) {
 		keys := []string{cacheKey}
@@ -1847,7 +1857,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 				break
 			}
 		}
-		s.cache.setSessionAliases(authID, bindingProvider, primaryID, keys...)
+		s.cache.setSessionAliases(authID, bindingProvider, poolSessionIdentity(ctx, primaryID), keys...)
 	}
 
 	if cachedAuthID, ok := s.cache.GetAndRefresh(cacheKey); ok {
@@ -1900,7 +1910,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 				providers[candidateProvider] = struct{}{}
 			}
 		}
-		if parentAuthID := s.cache.latestSessionAuth(fallbackID, providers); parentAuthID != "" {
+		if parentAuthID := s.cache.latestSessionAuth(poolSessionIdentity(ctx, fallbackID), providers); parentAuthID != "" {
 			for _, auth := range available {
 				if auth.ID == parentAuthID {
 					bind(auth.ID, true)
@@ -2403,7 +2413,10 @@ func (s *SessionAffinitySelector) LookupAffinity(provider, model, sessionID stri
 }
 
 // OnResult handles session affinity binding or release based on execution outcome.
-func (s *SessionAffinitySelector) OnResult(res Result) {
+func (s *SessionAffinitySelector) OnResult(res Result) { s.OnResultContext(context.Background(), res) }
+
+// OnResultContext retains the authenticated scope of the originating request.
+func (s *SessionAffinitySelector) OnResultContext(ctx context.Context, res Result) {
 	if s == nil || res.AuthID == "" {
 		return
 	}
@@ -2492,11 +2505,11 @@ func (s *SessionAffinitySelector) OnResult(res Result) {
 		fallbackID = cliproxysession.BoundSessionIdentity(fallbackID)
 	}
 
-	cacheKey := ns + "::" + primaryID + "::" + nsModel
+	cacheKey := poolAffinityKey(ctx, ns, primaryID, nsModel)
 	isFork, _ := res.Options.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool)
 	var fallbackKey string
 	if fallbackID != "" && fallbackID != primaryID && !isSubagentSession(primaryID, fallbackID) && !isFork {
-		fallbackKey = ns + "::" + fallbackID + "::" + nsModel
+		fallbackKey = poolAffinityKey(ctx, ns, fallbackID, nsModel)
 	}
 	if res.Success {
 		s.cache.Touch(cacheKey, res.AuthID)
@@ -2513,6 +2526,9 @@ func (s *SessionAffinitySelector) OnResult(res Result) {
 }
 
 func (s *SessionAffinitySelector) boundAuthForRequest(providers []string, model string, opts cliproxyexecutor.Options) (string, bool) {
+	return s.boundAuthForContext(context.Background(), providers, model, opts)
+}
+func (s *SessionAffinitySelector) boundAuthForContext(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options) (string, bool) {
 	if s == nil {
 		return "", false
 	}
@@ -2566,14 +2582,14 @@ func (s *SessionAffinitySelector) boundAuthForRequest(providers []string, model 
 
 	if primaryID != "" {
 		for _, candProvider := range candidateProviders {
-			if authID, ok := s.cache.Get(candProvider + "::" + primaryID + "::" + modelKey); ok && authID != "" {
+			if authID, ok := s.cache.Get(poolAffinityKey(ctx, candProvider, primaryID, modelKey)); ok && authID != "" {
 				return authID, true
 			}
 		}
 	}
 	if fallbackID != "" && fallbackID != primaryID && !isSubagent && !isFork {
 		for _, candProvider := range candidateProviders {
-			if authID, ok := s.cache.Get(candProvider + "::" + fallbackID + "::" + modelKey); ok && authID != "" {
+			if authID, ok := s.cache.Get(poolAffinityKey(ctx, candProvider, fallbackID, modelKey)); ok && authID != "" {
 				return authID, true
 			}
 		}

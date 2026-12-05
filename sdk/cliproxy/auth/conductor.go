@@ -200,6 +200,7 @@ type Manager struct {
 	poolActive                map[string]int
 	poolMoving                map[string]bool
 	poolSelectors             map[string]Selector
+	poolRuntimes              map[string]*PoolRuntime
 	inFlightTracker           *inFlightTracker
 	store                     Store
 	cooldownStore             CooldownStateStore

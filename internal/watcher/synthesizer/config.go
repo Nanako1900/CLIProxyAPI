@@ -152,6 +152,9 @@ func (s *ConfigSynthesizer) synthesizeGeminiKeyEntries(ctx *SynthesisContext, en
 			attrs["api_key"] = key
 		}
 		metadata := map[string]any{}
+		if entry.SchedulingID != "" {
+			metadata["scheduling_id"] = entry.SchedulingID
+		}
 		if entry.DisableCooling != nil {
 			metadata["disable_cooling"] = *entry.DisableCooling
 		}
@@ -221,6 +224,9 @@ func (s *ConfigSynthesizer) synthesizeClaudeKeys(ctx *SynthesisContext) []*corea
 			attrs["api_key"] = key
 		}
 		metadata := map[string]any{}
+		if ck.SchedulingID != "" {
+			metadata["scheduling_id"] = ck.SchedulingID
+		}
 		if ck.DisableCooling != nil {
 			metadata["disable_cooling"] = *ck.DisableCooling
 		}
@@ -312,6 +318,9 @@ func (s *ConfigSynthesizer) synthesizeCodexStyleKeys(ctx *SynthesisContext, entr
 			attrs["api_key"] = key
 		}
 		metadata := map[string]any{}
+		if entry.SchedulingID != "" {
+			metadata["scheduling_id"] = entry.SchedulingID
+		}
 		if entry.DisableCooling != nil {
 			metadata["disable_cooling"] = *entry.DisableCooling
 		}
@@ -402,6 +411,9 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) []*cor
 				"config_index": strconv.Itoa(i),
 			}
 			metadata := map[string]any{}
+			if entry.SchedulingID != "" {
+				metadata["scheduling_id"] = entry.SchedulingID
+			}
 			if disableCooling != nil {
 				metadata["disable_cooling"] = *disableCooling
 			}
@@ -455,6 +467,9 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) []*cor
 				"config_index": strconv.Itoa(i),
 			}
 			metadata := map[string]any{}
+			if compat.SchedulingID != "" {
+				metadata["scheduling_id"] = compat.SchedulingID
+			}
 			if disableCooling != nil {
 				metadata["disable_cooling"] = *disableCooling
 			}
@@ -537,6 +552,9 @@ func (s *ConfigSynthesizer) synthesizeVertexCompat(ctx *SynthesisContext) []*cor
 		}
 		addConfigHeadersToAttrs(compat.Headers, attrs)
 		metadata := map[string]any{}
+		if compat.SchedulingID != "" {
+			metadata["scheduling_id"] = compat.SchedulingID
+		}
 		if compat.DisableCooling != nil {
 			metadata["disable_cooling"] = *compat.DisableCooling
 		}

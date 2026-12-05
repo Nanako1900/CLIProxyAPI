@@ -28,6 +28,9 @@ type VertexCompatKey struct {
 	// Prefix optionally namespaces model aliases for this credential (e.g., "teamA/vertex-pro").
 	Prefix string `yaml:"prefix,omitempty" json:"prefix,omitempty"`
 
+	// SchedulingID is a stable host reference preserved across API key rotation.
+	SchedulingID string `yaml:"scheduling-id,omitempty" json:"scheduling-id,omitempty"`
+
 	// PoolID assigns this credential to one account pool.
 	PoolID string `yaml:"pool-id,omitempty" json:"pool-id,omitempty"`
 

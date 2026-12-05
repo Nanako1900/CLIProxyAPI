@@ -89,7 +89,7 @@ func openAICompatModelPoolKey(auth *Auth, requestedModel string) string {
 	if base == "" {
 		base = strings.TrimSpace(requestedModel)
 	}
-	return strings.ToLower(strings.TrimSpace(auth.ID)) + "|" + openAICompatProviderKey(auth) + "|" + strings.ToLower(base)
+	return auth.AccountPoolID() + "|" + strconv.FormatUint(auth.RegistrationEpoch, 10) + "|" + strings.ToLower(strings.TrimSpace(auth.ID)) + "|" + openAICompatProviderKey(auth) + "|" + strings.ToLower(base)
 }
 
 func (m *Manager) nextModelPoolOffset(key string, size int) int {

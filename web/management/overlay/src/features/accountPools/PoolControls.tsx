@@ -88,19 +88,21 @@ export function PoolEditor({
         disabled={disabled}
         onChange={(enabled) => onChange({ ...pool, enabled })}
       />
-      <label className={styles.field}>
-        <span>{t('account_pools.strategy')}</span>
-        <Select
-          ariaLabel={t('account_pools.strategy')}
-          value={pool.strategy || ''}
-          disabled={disabled}
-          onChange={(strategy) => onChange({ ...pool, strategy })}
-          options={['', 'round-robin', 'weighted-round-robin', 'fill-first'].map((value) => ({
-            value,
-            label: t(`account_pools.strategy_${value || 'inherit'}`),
-          }))}
-        />
-      </label>
+      {!pool.scheduling && (
+        <label className={styles.field}>
+          <span>{t('account_pools.strategy')}</span>
+          <Select
+            ariaLabel={t('account_pools.strategy')}
+            value={pool.strategy || ''}
+            disabled={disabled}
+            onChange={(strategy) => onChange({ ...pool, strategy })}
+            options={['', 'round-robin', 'weighted-round-robin', 'fill-first'].map((value) => ({
+              value,
+              label: t(`account_pools.strategy_${value || 'inherit'}`),
+            }))}
+          />
+        </label>
+      )}
     </div>
   );
 }

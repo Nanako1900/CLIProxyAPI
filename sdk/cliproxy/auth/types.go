@@ -53,6 +53,10 @@ func GetRequestInfo(ctx context.Context) *RequestInfo {
 
 // Auth encapsulates the runtime state and metadata associated with a single credential.
 type Auth struct {
+	// Pool policy projections exist only on detached selection snapshots.
+	poolPolicyApplied bool
+	poolPriority      int
+	poolWeight        int64
 	// PoolID carries synthesized API-key membership. OAuth membership is persisted in Metadata["pool_id"].
 	PoolID string `json:"pool_id,omitempty"`
 	// ID uniquely identifies the auth record across restarts.

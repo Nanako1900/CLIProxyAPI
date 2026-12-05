@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/Button';
 import { Select } from '@/components/ui/Select';
@@ -44,6 +45,7 @@ export function AccountPoolsPage() {
 
 function PoolWorkspace({ apiBase, connected }: { apiBase: string; connected: boolean }) {
   const { t } = useTranslation();
+  const [params] = useSearchParams();
   const [connection] = useState(accountPoolsConnection);
   const [snapshot, setSnapshot] = useState<PoolSnapshot | null>(null);
   const [draft, setDraft] = useState<PoolDraft | null>(null);
@@ -55,8 +57,10 @@ function PoolWorkspace({ apiBase, connected }: { apiBase: string; connected: boo
   const [review, setReview] = useState(false);
   const [runtime, setRuntime] = useState<PoolRuntime | null>(null);
   const [runtimeFailed, setRuntimeFailed] = useState(false);
-  const [tab, setTab] = useState<Tab>('pools');
-  const [filter, setFilter] = useState('*');
+  const [tab, setTab] = useState<Tab>(
+    tabs.includes(params.get('tab') as Tab) ? (params.get('tab') as Tab) : 'pools'
+  );
+  const [filter, setFilter] = useState(params.get('pool') ?? '*');
   const [deleting, setDeleting] = useState<string | null>(null);
   const [assignment, setAssignment] = useState<{
     member: PoolMember | ConfigPoolMember;
@@ -98,6 +102,9 @@ function PoolWorkspace({ apiBase, connected }: { apiBase: string; connected: boo
       'pool_not_empty',
       'pool_state_unavailable',
       'membership_not_confirmed',
+      'pool_id_retired',
+      'pool_experiment_active',
+      'policy_activation_pending',
     ];
     const key =
       details.status === 412
@@ -294,6 +301,7 @@ function PoolWorkspace({ apiBase, connected }: { apiBase: string; connected: boo
 
   return (
     <div className={styles.page}>
+      <Link to="/account-pools">← {t('pool_scheduling.title')}</Link>
       <header className={styles.heading}>
         <div>
           <h1>{t('account_pools.title')}</h1>

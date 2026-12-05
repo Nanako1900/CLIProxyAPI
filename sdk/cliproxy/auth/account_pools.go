@@ -45,6 +45,12 @@ func ApplyAuthPoolMetadata(a *Auth, source map[string]any) {
 	if a == nil {
 		return
 	}
+	if id, exists := source["scheduling_id"]; exists {
+		if a.Metadata == nil {
+			a.Metadata = make(map[string]any)
+		}
+		a.Metadata["scheduling_id"] = id
+	}
 	value, exists := source["pool_id"]
 	if !exists {
 		return
@@ -90,6 +96,19 @@ func (m *Manager) checkPoolScope(ctx context.Context) error {
 // admitPool revalidates a selected snapshot and fences membership changes for the
 // lifetime of the upstream operation. It never holds m.mu over network I/O.
 func (m *Manager) admitPool(ctx context.Context, selected *Auth, upstreamModel string) (func(), error) {
+	releaseCapacity, errCapacity := m.acquireScheduledPool(ctx)
+	if errCapacity != nil {
+		return nil, errCapacity
+	}
+	admitted := false
+	defer func() {
+		if !admitted {
+			releaseCapacity()
+			if state := scheduledRequest(ctx); state != nil {
+				state.refundPendingRPM()
+			}
+		}
+	}()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.checkPoolScope(ctx); err != nil {
@@ -109,6 +128,16 @@ func (m *Manager) admitPool(ctx context.Context, selected *Auth, upstreamModel s
 		return nil, &poolError{"auth_not_found", http.StatusServiceUnavailable}
 	}
 	current := m.auths[selected.ID]
+	if p, exists := m.runtimeConfig.Load().(*internalconfig.Config).AccountPool(scope.ID); exists && (p.Scheduling != nil || m.poolRuntimes[scope.ID] != nil) && scheduledRequest(ctx) == nil {
+		return nil, &poolError{"pool_state_unavailable", http.StatusServiceUnavailable}
+	}
+	if state := scheduledRequest(ctx); state != nil {
+		live := m.poolRuntimes[scope.ID]
+		configured, exists := m.runtimeConfig.Load().(*internalconfig.Config).AccountPool(scope.ID)
+		if live == nil || !exists || configured.Scheduling == nil || configured.Scheduling != live.source || live.config.InstanceID != state.runtime.config.InstanceID {
+			return nil, &poolError{"pool_state_unavailable", http.StatusServiceUnavailable}
+		}
+	}
 	if m.poolMoving[selected.ID] || current == nil || current.AccountPoolID() != scope.ID || current.Disabled ||
 		current.RegistrationEpoch != selected.RegistrationEpoch {
 		return nil, &poolError{"pinned_auth_scope_conflict", http.StatusConflict}
@@ -116,21 +145,52 @@ func (m *Manager) admitPool(ctx context.Context, selected *Auth, upstreamModel s
 	if planMismatch() {
 		return nil, errClaudePlanChanged
 	}
+	if state := scheduledRequest(ctx); state != nil {
+		if _, allowed := state.compiled.rule(current); !allowed {
+			return nil, &poolError{"pool_no_eligible_accounts", 503}
+		}
+		checkModel := m.selectionModelForAuth(current, state.model)
+		if blocked, _, _ := isAuthBlockedForModelForRequest(ctx, current, checkModel, time.Now(), state.headers); blocked {
+			return nil, &poolError{"pool_candidate_unavailable", 503}
+		}
+		if state.attempts.Add(1) > int64(state.policy.Retry.MaxAttemptsTotal) {
+			return nil, &poolError{"pool_attempt_budget_exhausted", 503}
+		}
+	}
 	if m.poolActive == nil {
 		m.poolActive = make(map[string]int)
 	}
 	m.poolActive[selected.ID]++
+	admitted = true
 	var once sync.Once
 	return func() {
 		once.Do(func() {
+			if state := scheduledRequest(ctx); state != nil {
+				state.commitPendingRPM(selected.ID)
+			}
 			m.mu.Lock()
 			defer m.mu.Unlock()
 			m.poolActive[selected.ID]--
 			if m.poolActive[selected.ID] == 0 {
 				delete(m.poolActive, selected.ID)
 			}
+			releaseCapacity()
 		})
 	}, nil
+}
+
+func finalizePoolRPM(ctx context.Context, a *Auth, err error) {
+	state := scheduledRequest(ctx)
+	if state == nil {
+		return
+	}
+	if err != nil && !executor.UpstreamAttempted(ctx) && isRequestScopedError(err) {
+		state.refundPendingRPM()
+		return
+	}
+	if a != nil {
+		state.commitPendingRPM(a.ID)
+	}
 }
 
 func (m *Manager) executeInPool(ctx context.Context, target ProviderExecutor, a *Auth, req executor.Request, opts executor.Options) (executor.Response, error) {
@@ -143,7 +203,9 @@ func (m *Manager) executeInPool(ctx context.Context, target ProviderExecutor, a 
 	}
 	defer release()
 	opts = poolExecutionOptions(ctx, opts)
-	return target.Execute(ctx, a, req, opts)
+	resp, errExec := target.Execute(ctx, a, req, opts)
+	finalizePoolRPM(ctx, a, errExec)
+	return resp, errExec
 }
 
 func (m *Manager) countInPool(ctx context.Context, target ProviderExecutor, a *Auth, req executor.Request, opts executor.Options) (executor.Response, error) {
@@ -156,7 +218,9 @@ func (m *Manager) countInPool(ctx context.Context, target ProviderExecutor, a *A
 	}
 	defer release()
 	opts = poolExecutionOptions(ctx, opts)
-	return target.CountTokens(ctx, a, req, opts)
+	resp, errCount := target.CountTokens(ctx, a, req, opts)
+	finalizePoolRPM(ctx, a, errCount)
+	return resp, errCount
 }
 
 func (m *Manager) streamInPool(ctx context.Context, target ProviderExecutor, a *Auth, req executor.Request, opts executor.Options) (*executor.StreamResult, error) {
@@ -169,6 +233,7 @@ func (m *Manager) streamInPool(ctx context.Context, target ProviderExecutor, a *
 	}
 	opts = poolExecutionOptions(ctx, opts)
 	result, errStream := target.ExecuteStream(ctx, a, req, opts)
+	finalizePoolRPM(ctx, a, errStream)
 	if errStream != nil || result == nil || result.Chunks == nil {
 		release()
 		return result, errStream
@@ -200,12 +265,20 @@ func (m *Manager) reconcilePoolSelectorsLocked(previous, next *internalconfig.Co
 	current := make(map[string]Selector)
 	if next.AccountPools.Enabled {
 		for _, p := range next.AccountPools.Pools {
-			if !p.IsEnabled() {
+			if !p.IsEnabled() || p.Scheduling != nil {
 				continue
 			}
-			if previous != nil && reflect.DeepEqual(previous.Routing, next.Routing) {
+			if previous != nil {
 				prior, ok := previous.AccountPool(p.ID)
-				if ok && prior.Strategy == p.Strategy && old[p.ID] != nil {
+				before, after := previous.Routing, next.Routing
+				before.QuotaShadow, after.QuotaShadow = internalconfig.QuotaShadowConfig{}, internalconfig.QuotaShadowConfig{}
+				if prior.Strategy != "" {
+					before.Strategy = prior.Strategy
+				}
+				if p.Strategy != "" {
+					after.Strategy = p.Strategy
+				}
+				if ok && reflect.DeepEqual(before, after) && old[p.ID] != nil {
 					current[p.ID] = old[p.ID]
 					delete(old, p.ID)
 					continue
@@ -243,7 +316,13 @@ func (m *Manager) reconcilePoolSelectorsLocked(previous, next *internalconfig.Co
 }
 
 func (m *Manager) selectorForContextLocked(ctx context.Context) Selector {
+	if state := scheduledRequest(ctx); state != nil {
+		return state.selector
+	}
 	if scope, ok := pool.FromContext(ctx); ok {
+		if runtime := m.poolRuntimes[scope.ID]; runtime != nil {
+			return runtime.selector
+		}
 		if selector := m.poolSelectors[scope.ID]; selector != nil {
 			return selector
 		}
@@ -279,6 +358,12 @@ func (m *Manager) selectorsSnapshot() []Selector {
 	selectors := []Selector{m.selector}
 	for _, selector := range m.poolSelectors {
 		selectors = append(selectors, selector)
+	}
+	for _, runtime := range m.poolRuntimes {
+		selectors = append(selectors, runtime.selector)
+		if runtime.candidate != nil {
+			selectors = append(selectors, runtime.candidate)
+		}
 	}
 	return selectors
 }

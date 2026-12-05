@@ -1,0 +1,440 @@
+.page {
+  width: 100%;
+  max-width: 1240px;
+  min-width: 0;
+  margin: 0 auto;
+  padding-bottom: 32px;
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  h1,
+  h2,
+  h3,
+  p {
+    margin: 0;
+  }
+  h1 {
+    font-size: 29px;
+    font-weight: 650;
+    letter-spacing: -0.8px;
+    margin-top: 8px;
+  }
+  h2 {
+    font-size: 18px;
+    font-weight: 650;
+  }
+  h3 {
+    font-size: 14px;
+    font-weight: 600;
+  }
+  p {
+    line-height: 1.65;
+  }
+  a {
+    color: var(--primary-color);
+    font-size: 13px;
+    text-underline-offset: 4px;
+  }
+  small {
+    display: block;
+    color: var(--text-secondary);
+    font-size: 11px;
+    margin-top: 5px;
+    line-height: 1.5;
+  }
+  code {
+    font-size: 12px;
+    overflow-wrap: anywhere;
+  }
+  :global(.form-group) {
+    margin: 0;
+    min-width: 0;
+  }
+}
+.heading,
+.sectionHeading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  flex-wrap: wrap;
+  p {
+    margin-top: 7px;
+    font-size: 13px;
+    color: var(--text-secondary);
+    max-width: 690px;
+  }
+}
+.eyebrow {
+  color: var(--text-tertiary);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 1px;
+}
+.actions {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  min-width: 0;
+}
+.surface {
+  background: var(--bg-primary);
+  border: 1px solid var(--border-color);
+  border-radius: 14px;
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  min-width: 0;
+}
+.statusLine {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.badge {
+  padding: 4px 9px;
+  font-size: 11px;
+  border-radius: 6px;
+  color: var(--text-secondary);
+  background: var(--bg-tertiary);
+  font-weight: 600;
+  width: fit-content;
+}
+.tabs {
+  display: flex;
+  gap: 28px;
+  border-bottom: 1px solid var(--border-color);
+  flex-wrap: wrap;
+  button {
+    background: none;
+    border: none;
+    border-bottom: 2px solid transparent;
+    color: var(--text-secondary);
+    font: inherit;
+    font-size: 13px;
+    padding: 12px 0;
+    cursor: pointer;
+  }
+  button[aria-selected='true'] {
+    color: var(--text-primary);
+    border-color: var(--primary-color);
+    font-weight: 650;
+  }
+  button:focus-visible {
+    outline: 2px solid var(--primary-color);
+    outline-offset: 3px;
+  }
+}
+.metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(115px, 1fr));
+  gap: 0;
+  padding: 8px 0;
+  > div {
+    padding: 8px 22px;
+    border-left: 1px solid var(--border-color);
+    &:first-child {
+      padding-left: 0;
+      border: 0;
+    }
+  }
+  span {
+    display: block;
+    color: var(--text-secondary);
+    font-size: 12px;
+    margin-bottom: 10px;
+  }
+  strong {
+    font-size: 27px;
+    font-weight: 550;
+    letter-spacing: -0.7px;
+    font-variant-numeric: tabular-nums;
+  }
+}
+.caption {
+  font-size: 11px;
+  color: var(--text-tertiary);
+  margin-top: 9px !important;
+  line-height: 1.6;
+}
+.poolGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
+  gap: 16px;
+}
+.poolCard {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  text-align: left;
+  gap: 19px;
+  padding: 24px;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  border: 1px solid var(--border-color);
+  border-radius: 14px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  transition: border-color 0.15s;
+  &:hover {
+    border-color: var(--primary-color);
+  }
+  &:focus-visible {
+    outline: 2px solid var(--primary-color);
+    outline-offset: 3px;
+  }
+  code {
+    color: var(--text-tertiary);
+  }
+}
+.cardTop {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  align-items: center;
+  strong {
+    font-size: 18px;
+    overflow-wrap: anywhere;
+  }
+}
+.cardAction {
+  color: var(--primary-color);
+  border-top: 1px solid var(--border-color);
+  padding-top: 16px;
+}
+.formGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+}
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 13px;
+}
+.note,
+.warning,
+.pending {
+  border: 1px solid var(--border-color);
+  border-radius: 9px;
+  padding: 12px 16px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  background: var(--bg-secondary);
+  line-height: 1.65;
+}
+.warning {
+  color: var(--warning-text);
+  background: var(--warning-bg);
+  border-color: var(--warning-border);
+  p {
+    margin-bottom: 12px;
+  }
+}
+.pending {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.tierList {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.tier {
+  flex: 1;
+  min-width: min(100%, 220px);
+  display: grid;
+  grid-template-columns: 1fr 90px;
+  align-items: center;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--border-color);
+  border-radius: 9px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.accountList {
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  overflow: hidden;
+  &:empty {
+    display: none;
+  }
+}
+.accountRow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(130px, 210px) 95px;
+  align-items: center;
+  gap: 18px;
+  padding: 16px;
+  font-size: 12px;
+  &:not(:first-child) {
+    border-top: 1px solid var(--border-color);
+  }
+}
+.identity {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  strong {
+    font-size: 13px;
+    font-weight: 550;
+  }
+}
+.advanced {
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  padding: 18px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  summary {
+    cursor: pointer;
+    color: var(--text-primary);
+    font-weight: 550;
+  }
+  > :not(summary) {
+    margin-top: 18px;
+  }
+}
+.tableScroll {
+  width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+    text-align: left;
+  }
+  th {
+    font-weight: 550;
+    color: var(--text-secondary);
+  }
+  th,
+  td {
+    padding: 13px 12px;
+    border-bottom: 1px solid var(--border-color);
+    vertical-align: top;
+    max-width: 260px;
+    overflow-wrap: anywhere;
+  }
+  pre {
+    font-size: 11px;
+    line-height: 1.6;
+    margin: 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+    min-width: 120px;
+  }
+}
+.endpoint {
+  display: grid;
+  gap: 10px;
+  padding: 16px;
+  background: var(--bg-secondary);
+  border-radius: 8px;
+  font-size: 12px;
+}
+.empty {
+  padding: 40px 20px;
+  color: var(--text-secondary);
+  text-align: center;
+  font-size: 13px;
+  border: 1px dashed var(--border-color);
+  border-radius: 12px;
+}
+.saveBar {
+  position: sticky;
+  bottom: 16px;
+  z-index: 8;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  background: var(--floating-surface);
+  border: 1px solid var(--border-color);
+  border-radius: 12px;
+  padding: 15px 20px;
+  box-shadow: var(--shadow-lg);
+  font-size: 13px;
+  > div:first-child {
+    display: grid;
+    gap: 5px;
+    min-width: 0;
+    span {
+      color: var(--text-secondary);
+      font-size: 12px;
+    }
+  }
+}
+.historyRow {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--border-color);
+  align-items: center;
+}
+@media (max-width: 700px) {
+  .page {
+    gap: 18px;
+  }
+  .heading h1 {
+    font-size: 24px;
+  }
+  .surface {
+    padding: 16px;
+    gap: 20px;
+  }
+  .tabs {
+    gap: 16px;
+    button {
+      font-size: 12px;
+    }
+  }
+  .formGrid {
+    grid-template-columns: 1fr;
+  }
+  .accountRow {
+    grid-template-columns: minmax(0, 1fr) 90px;
+    gap: 12px;
+    .identity {
+      grid-column: 1/-1;
+    }
+  }
+  .metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    row-gap: 10px;
+    > div {
+      padding: 8px 14px;
+      &:nth-child(odd) {
+        border: 0;
+        padding-left: 0;
+      }
+    }
+  }
+  .saveBar {
+    bottom: 8px;
+    padding: 12px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .poolCard {
+    transition: none;
+  }
+}

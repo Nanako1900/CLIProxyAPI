@@ -43,6 +43,7 @@ type Handler struct {
 	configFilePath          string
 	mu                      sync.Mutex
 	poolMutationMu          sync.Mutex // Serializes pool removal with management membership writes.
+	poolConfigWriter        func(string, []byte, os.FileMode) error
 	authStatusMu            sync.Mutex
 	copilotOAuthWorkers     sync.WaitGroup
 	reloadMu                sync.Mutex

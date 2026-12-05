@@ -141,7 +141,7 @@ type quotaShadowEvaluation struct {
 // hands scoring and serialization to the recorder goroutine.
 func (m *Manager) observeQuotaShadowSelection(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}, picked *Auth, pickedProvider string, pickErr error) {
 	recorder := m.quotaShadow.Load()
-	if recorder == nil || m.HomeEnabled() {
+	if recorder == nil || m.HomeEnabled() || m.poolSchedulingConfigured(ctx) {
 		return
 	}
 	now := time.Now()
@@ -350,7 +350,7 @@ func compareDescending(a, b float64) (decided bool, less bool) {
 // one execution so window semantics and consumption can be analyzed offline.
 func (m *Manager) observeQuotaShadowResult(ctx context.Context, result Result, auth *Auth, now time.Time) {
 	recorder := m.quotaShadow.Load()
-	if recorder == nil || auth == nil || m.HomeEnabled() {
+	if recorder == nil || auth == nil || m.HomeEnabled() || m.poolSchedulingConfigured(ctx) {
 		return
 	}
 	provider := canonicalSchedulingProvider(executorKeyFromAuth(auth))

@@ -322,7 +322,7 @@ func (m *Manager) normalizeSessionAffinityNeverTerminalError(ctx context.Context
 	if !ok || affinity == nil || !affinity.rebindOnNever {
 		return err
 	}
-	if _, okBound := affinity.boundAuthForRequest(providers, model, opts); !okBound {
+	if _, okBound := affinity.boundAuthForContext(ctx, providers, model, opts); !okBound {
 		return err
 	}
 	rerr := resultErrorFromError(err)
@@ -358,6 +358,8 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	defer func() { scope.end() }()
 	ctx = cliproxyexecutor.WithRequestProxyURL(ctx, opts.ProxyURL)
 	req, opts = cliproxysession.Enrich(req, opts)
+	ctx = m.beginPoolRequest(ctx, req.Model, opts)
+	defer m.refundPendingPoolRPM(ctx)
 	ctx = WithCodexClientRequest(ctx, isOpenAIImageExecutionOptions(opts) || IsCodexClientRequest(ctx, opts.Headers))
 	ctx = coreusage.CaptureIdentity(ctx)
 	ctx = contextWithInFlightScope(ctx, scope)
@@ -378,7 +380,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 		return resp, unwrapExecutionBoundaryError(errHome)
 	}
 
-	defaultRequestRetry, maxRetryCredentials, maxWait := m.retrySettings()
+	defaultRequestRetry, maxRetryCredentials, maxWait := m.retrySettingsForContext(ctx)
 
 	var lastErr error
 	var preferredUpstreamErr error
@@ -546,6 +548,8 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 	defer func() { scope.end() }()
 	ctx = cliproxyexecutor.WithRequestProxyURL(ctx, opts.ProxyURL)
 	req, opts = cliproxysession.Enrich(req, opts)
+	ctx = m.beginPoolRequest(ctx, req.Model, opts)
+	defer m.refundPendingPoolRPM(ctx)
 	ctx = WithCodexClientRequest(ctx, IsCodexClientRequest(ctx, opts.Headers))
 	ctx = coreusage.CaptureIdentity(ctx)
 	ctx = contextWithInFlightScope(ctx, scope)
@@ -559,7 +563,7 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 		return resp, unwrapExecutionBoundaryError(errHome)
 	}
 
-	defaultRequestRetry, maxRetryCredentials, maxWait := m.retrySettings()
+	defaultRequestRetry, maxRetryCredentials, maxWait := m.retrySettingsForContext(ctx)
 
 	var lastErr error
 	var preferredUpstreamErr error
@@ -634,6 +638,8 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	}()
 	ctx = cliproxyexecutor.WithRequestProxyURL(ctx, opts.ProxyURL)
 	req, opts = cliproxysession.Enrich(req, opts)
+	ctx = m.beginPoolRequest(ctx, req.Model, opts)
+	defer m.refundPendingPoolRPM(ctx)
 	ctx = WithCodexClientRequest(ctx, isOpenAIImageExecutionOptions(opts) || IsCodexClientRequest(ctx, opts.Headers))
 	ctx = coreusage.CaptureIdentity(ctx)
 	ctx = contextWithInFlightScope(ctx, scope)
@@ -652,7 +658,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		return nil, errThread
 	}
 
-	defaultRequestRetry, maxRetryCredentials, maxWait := m.retrySettings()
+	defaultRequestRetry, maxRetryCredentials, maxWait := m.retrySettingsForContext(ctx)
 
 	var lastErr error
 	var preferredUpstreamErr error
