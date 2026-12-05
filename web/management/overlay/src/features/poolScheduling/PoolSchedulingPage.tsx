@@ -1133,8 +1133,10 @@ function PolicyDiff({
     'admission.max-in-flight': 'max_in_flight',
     'admission.max-queued': 'max_queued',
     'rate-limit.per-account-rpm': 'per_account_rpm',
+    'rate-limit.burst': 'rpm_burst',
     'rate-limit.max-queued': 'rpm_max_queued',
     'rate-limit.max-wait': 'rpm_max_wait',
+    'rate-limit.affinity-wait': 'rpm_affinity_wait',
   };
   const flatten = (policy: PoolPolicy): Record<string, string | number | boolean> => {
     const entries: Record<string, string | number | boolean> = {};

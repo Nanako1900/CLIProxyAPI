@@ -508,10 +508,19 @@ func TestPoolSchedulingPublishGPTRPMGuardAndExperimentRateLimitCheck(t *testing.
 		t.Fatalf("expected 422 for zero RPM with gpt-rpm-guard, got %d %s", badResp.Code, badResp.Body.String())
 	}
 
-	// Valid gpt-rpm-guard publishes durably and surfaces rpm_limit in workspace members.
+	// Burst exceeding per-account-rpm must be rejected with 422.
+	invalidBurst := h.authManager.LegacyPoolPolicy("alpha")
+	invalidBurst.RulePreset = config.PoolRulePresetGPTRPMGuard
+	invalidBurst.RateLimit = config.PoolRateLimitPolicy{PerAccountRPM: 8, Burst: 9, MaxQueued: 64, MaxWait: "15s", AffinityWait: "3s"}
+	badBurstResp := poolSchedulingRequest(t, r, "POST", "/pools/alpha/policy/validate", policyBody(t, invalidBurst), "", "")
+	if badBurstResp.Code != 422 {
+		t.Fatalf("expected 422 for burst > per-account-rpm, got %d %s", badBurstResp.Code, badBurstResp.Body.String())
+	}
+
+	// Valid gpt-rpm-guard with burst and affinity-wait publishes durably and surfaces rpm_limit in workspace members.
 	valid := h.authManager.LegacyPoolPolicy("alpha")
 	valid.RulePreset = config.PoolRulePresetGPTRPMGuard
-	valid.RateLimit = config.PoolRateLimitPolicy{PerAccountRPM: 8, MaxQueued: 64, MaxWait: "15s"}
+	valid.RateLimit = config.PoolRateLimitPolicy{PerAccountRPM: 8, Burst: 2, MaxQueued: 64, MaxWait: "15s", AffinityWait: "3s"}
 	published := poolSchedulingRequest(t, r, "PUT", "/pools/alpha/policy", policyBody(t, valid), read.Header().Get("ETag"), uuid.NewString())
 	if published.Code != 200 || ojson.GetBytes(published.Body.Bytes(), "state").String() != "effective" {
 		t.Fatalf("publish gpt-rpm-guard: %d %s", published.Code, published.Body.String())
@@ -522,7 +531,11 @@ func TestPoolSchedulingPublishGPTRPMGuardAndExperimentRateLimitCheck(t *testing.
 		t.Fatal(err)
 	}
 	alpha, _ := loaded.AccountPool("alpha")
-	if alpha.Scheduling == nil || alpha.Scheduling.ActivePolicy.RulePreset != config.PoolRulePresetGPTRPMGuard || alpha.Scheduling.ActivePolicy.RateLimit.PerAccountRPM != 8 {
+	if alpha.Scheduling == nil ||
+		alpha.Scheduling.ActivePolicy.RulePreset != config.PoolRulePresetGPTRPMGuard ||
+		alpha.Scheduling.ActivePolicy.RateLimit.PerAccountRPM != 8 ||
+		alpha.Scheduling.ActivePolicy.RateLimit.Burst != 2 ||
+		alpha.Scheduling.ActivePolicy.RateLimit.AffinityWait != "3s" {
 		t.Fatalf("rate limit not persisted: %+v", alpha.Scheduling)
 	}
 
@@ -536,7 +549,7 @@ func TestPoolSchedulingPublishGPTRPMGuardAndExperimentRateLimitCheck(t *testing.
 
 	// Candidate policy during shadow experiment cannot diverge on rate-limit.
 	candidate := valid.Clone()
-	candidate.RateLimit.PerAccountRPM = 0
+	candidate.RateLimit = config.PoolRateLimitPolicy{}
 	candidate.RulePreset = ""
 	expDoc := ojson.NewDocString("{}")
 	_ = expDoc.Set("experiment", config.PoolExperiment{

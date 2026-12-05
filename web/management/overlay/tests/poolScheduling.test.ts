@@ -221,8 +221,10 @@ test('policy form is accessible, preserves zero retry semantics, and does not in
   expect(effectiveRulePreset(guardPolicy)).toBe('gpt-rpm-guard');
   expect(guardPolicy['rate-limit']).toEqual({
     'per-account-rpm': 8,
+    burst: 2,
     'max-queued': 64,
     'max-wait': '15s',
+    'affinity-wait': '3s',
   });
   expect(policy['rule-preset']).toBeUndefined();
 
@@ -236,8 +238,10 @@ test('policy form is accessible, preserves zero retry semantics, and does not in
   );
   expect(guardHtml).toContain('Rule preset');
   expect(guardHtml).toContain('Max RPM per account (0 = unlimited)');
+  expect(guardHtml).toContain('Burst smoothing cap (0 = off)');
   expect(guardHtml).toContain('RPM queue capacity (0 = no queue)');
   expect(guardHtml).toContain('RPM max queue wait (e.g. 15s)');
+  expect(guardHtml).toContain('Sticky session grace wait (e.g. 3s)');
 
   const resetPolicy = applyRulePreset(guardPolicy, 'default');
   expect(effectiveRulePreset(resetPolicy)).toBe('default');

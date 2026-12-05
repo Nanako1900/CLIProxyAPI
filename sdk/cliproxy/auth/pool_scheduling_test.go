@@ -6,10 +6,12 @@ import (
 	"math"
 	"net/http"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	executor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/pool"
 )
@@ -477,5 +479,277 @@ func TestPoolSchedulingPromotionKeepsCandidateAffinity(t *testing.T) {
 	next, err := scheduledCall(m, e, "basic", opts)
 	if err != nil || next != first {
 		t.Fatalf("promotion lost candidate binding: %q -> %q (%v)", first, next, err)
+	}
+}
+
+func TestPoolQuotaCodexDualWindowCoarseBandAndPerish(t *testing.T) {
+	now := time.Date(2026, 12, 5, 16, 0, 0, 0, time.UTC)
+	p := config.PoolSelectionPolicy{
+		Algorithm:         "quota-aware",
+		FallbackAlgorithm: "round-robin",
+		SoftLimitPercent:  90,
+		MaxQuotaAge:       "5m",
+	}
+	codexAuth := func(id string, observed time.Time, signals map[string]string) *Auth {
+		return &Auth{
+			ID:       id,
+			Provider: "codex",
+			Quota:    QuotaState{ObservedAt: observed, Signals: signals},
+		}
+	}
+	idsOf := func(auths []*Auth) []string {
+		out := make([]string, len(auths))
+		for i, a := range auths {
+			out[i] = a.ID
+		}
+		return out
+	}
+
+	// 1. Coarse 5% top band: 92% remaining and 89% remaining (3% apart) must BOTH stay in top band
+	// so load spreads instead of hammering a single account, while 60% remaining is excluded.
+	a92 := codexAuth("a92", now, map[string]string{
+		"X-Codex-Primary-Used-Percent":          "8",
+		"X-Codex-Primary-Window-Minutes":        "300",
+		"X-Codex-Primary-Reset-After-Seconds":   "10000",
+		"X-Codex-Secondary-Used-Percent":        "8",
+		"X-Codex-Secondary-Window-Minutes":      "10080",
+		"X-Codex-Secondary-Reset-After-Seconds": "500000",
+	})
+	a89 := codexAuth("a89", now, map[string]string{
+		"X-Codex-Primary-Used-Percent":          "11",
+		"X-Codex-Primary-Window-Minutes":        "300",
+		"X-Codex-Primary-Reset-After-Seconds":   "10000",
+		"X-Codex-Secondary-Used-Percent":        "11",
+		"X-Codex-Secondary-Window-Minutes":      "10080",
+		"X-Codex-Secondary-Reset-After-Seconds": "500000",
+	})
+	a60 := codexAuth("a60", now, map[string]string{
+		"X-Codex-Primary-Used-Percent":          "40",
+		"X-Codex-Primary-Window-Minutes":        "300",
+		"X-Codex-Primary-Reset-After-Seconds":   "10000",
+		"X-Codex-Secondary-Used-Percent":        "40",
+		"X-Codex-Secondary-Window-Minutes":      "10080",
+		"X-Codex-Secondary-Reset-After-Seconds": "500000",
+	})
+	band, complete := poolQuotaCandidates([]*Auth{a92, a89, a60}, p, now)
+	if !complete || !reflect.DeepEqual(idsOf(band), []string{"a92", "a89"}) {
+		t.Fatalf("expected 5%% top band [a92 a89] complete=true, got %v complete=%v", idsOf(band), complete)
+	}
+
+	// 2. Dual-window balance: weekly 80% remaining + 5h 80% remaining beats weekly 90% + 5h 15% (about to hit 5h wall).
+	balanced := codexAuth("balanced", now, map[string]string{
+		"X-Codex-Primary-Used-Percent":          "20",
+		"X-Codex-Primary-Window-Minutes":        "300",
+		"X-Codex-Primary-Reset-After-Seconds":   "14400",
+		"X-Codex-Secondary-Used-Percent":        "20",
+		"X-Codex-Secondary-Window-Minutes":      "10080",
+		"X-Codex-Secondary-Reset-After-Seconds": "500000",
+	})
+	shortTight := codexAuth("short-tight", now, map[string]string{
+		"X-Codex-Primary-Used-Percent":          "85",
+		"X-Codex-Primary-Window-Minutes":        "300",
+		"X-Codex-Primary-Reset-After-Seconds":   "14400",
+		"X-Codex-Secondary-Used-Percent":        "10",
+		"X-Codex-Secondary-Window-Minutes":      "10080",
+		"X-Codex-Secondary-Reset-After-Seconds": "500000",
+	})
+	dualPick, complete := poolQuotaCandidates([]*Auth{balanced, shortTight}, p, now)
+	if !complete || !reflect.DeepEqual(idsOf(dualPick), []string{"balanced"}) {
+		t.Fatalf("expected balanced dual-window account to beat tight 5h account, got %v complete=%v", idsOf(dualPick), complete)
+	}
+
+	// 3. Perish bonus: account with 60% weekly quota expiring in 1 day beats equal-remaining account with 6 days left.
+	expiring := codexAuth("expiring", now, map[string]string{
+		"X-Codex-Primary-Used-Percent":          "40",
+		"X-Codex-Primary-Window-Minutes":        "300",
+		"X-Codex-Primary-Reset-After-Seconds":   "14400",
+		"X-Codex-Secondary-Used-Percent":        "40",
+		"X-Codex-Secondary-Window-Minutes":      "10080",
+		"X-Codex-Secondary-Reset-After-Seconds": "86400", // 1 day left -> ~45.7% perishing
+	})
+	plentyTime := codexAuth("plenty-time", now, map[string]string{
+		"X-Codex-Primary-Used-Percent":          "40",
+		"X-Codex-Primary-Window-Minutes":        "300",
+		"X-Codex-Primary-Reset-After-Seconds":   "14400",
+		"X-Codex-Secondary-Used-Percent":        "40",
+		"X-Codex-Secondary-Window-Minutes":      "10080",
+		"X-Codex-Secondary-Reset-After-Seconds": "518400", // 6 days left -> 0% perishing
+	})
+	perishPick, complete := poolQuotaCandidates([]*Auth{plentyTime, expiring}, p, now)
+	if !complete || !reflect.DeepEqual(idsOf(perishPick), []string{"expiring"}) {
+		t.Fatalf("expected expiring-quota account to win via perish bonus, got %v complete=%v", idsOf(perishPick), complete)
+	}
+
+	// 4. x-codex-limit-reached: true marks the account soft-limited even when used-percent < 90%.
+	limitReached := codexAuth("limit-reached", now, map[string]string{
+		"X-Codex-Primary-Used-Percent":          "50",
+		"X-Codex-Primary-Window-Minutes":        "300",
+		"X-Codex-Primary-Reset-After-Seconds":   "10000",
+		"X-Codex-Secondary-Used-Percent":        "50",
+		"X-Codex-Secondary-Window-Minutes":      "10080",
+		"X-Codex-Secondary-Reset-After-Seconds": "500000",
+		"X-Codex-Limit-Reached":                 "true",
+	})
+	limitPick, complete := poolQuotaCandidates([]*Auth{limitReached, a60}, p, now)
+	if !complete || !reflect.DeepEqual(idsOf(limitPick), []string{"a60"}) {
+		t.Fatalf("expected limit-reached account excluded in favor of a60, got %v complete=%v", idsOf(limitPick), complete)
+	}
+
+	// 5. Expired 5h short window inside a fresh active 7d snapshot stays fresh (shortRem = 1.0).
+	rolledShort := codexAuth("rolled-short", now, map[string]string{
+		"X-Codex-Primary-Used-Percent":          "88",
+		"X-Codex-Primary-Window-Minutes":        "300",
+		"X-Codex-Primary-Reset-At":              fmt.Sprint(now.Add(-10 * time.Second).Unix()),
+		"X-Codex-Secondary-Used-Percent":        "20",
+		"X-Codex-Secondary-Window-Minutes":      "10080",
+		"X-Codex-Secondary-Reset-After-Seconds": "500000",
+	})
+	rolledPick, complete := poolQuotaCandidates([]*Auth{rolledShort, a60}, p, now)
+	if !complete || !reflect.DeepEqual(idsOf(rolledPick), []string{"rolled-short"}) {
+		t.Fatalf("expected rolled 5h window inside fresh 7d snapshot to stay fresh and win, got %v complete=%v", idsOf(rolledPick), complete)
+	}
+
+	// 6. Partial freshness: soft-limited fresh account is protected while stale/unobserved supported account rotates in,
+	// and complete stays false so shadow/readiness semantics stay conservative.
+	softFresh := codexAuth("soft-fresh", now, map[string]string{
+		"X-Codex-Primary-Used-Percent":          "95",
+		"X-Codex-Primary-Window-Minutes":        "300",
+		"X-Codex-Primary-Reset-After-Seconds":   "10000",
+		"X-Codex-Secondary-Used-Percent":        "95",
+		"X-Codex-Secondary-Window-Minutes":      "10080",
+		"X-Codex-Secondary-Reset-After-Seconds": "500000",
+	})
+	unobserved := &Auth{ID: "unobserved", Provider: "codex"}
+	partialPick, complete := poolQuotaCandidates([]*Auth{softFresh, unobserved}, p, now)
+	if complete || !reflect.DeepEqual(idsOf(partialPick), []string{"unobserved"}) {
+		t.Fatalf("expected partial freshness to protect softFresh and rotate unobserved with complete=false, got %v complete=%v", idsOf(partialPick), complete)
+	}
+	partialWithHealthy, complete := poolQuotaCandidates([]*Auth{softFresh, a92, unobserved}, p, now)
+	if complete || !reflect.DeepEqual(idsOf(partialWithHealthy), []string{"a92", "unobserved"}) {
+		t.Fatalf("expected partial freshness to include [a92 unobserved] and protect softFresh, got %v complete=%v", idsOf(partialWithHealthy), complete)
+	}
+}
+
+type codexPoolTestExecutor struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func (*codexPoolTestExecutor) Identifier() string { return "codex" }
+func (e *codexPoolTestExecutor) Execute(_ context.Context, a *Auth, _ executor.Request, _ executor.Options) (executor.Response, error) {
+	e.mu.Lock()
+	e.calls = append(e.calls, a.ID)
+	e.mu.Unlock()
+	return executor.Response{Payload: []byte(a.ID)}, nil
+}
+func (e *codexPoolTestExecutor) CountTokens(ctx context.Context, a *Auth, r executor.Request, o executor.Options) (executor.Response, error) {
+	return e.Execute(ctx, a, r, o)
+}
+func (e *codexPoolTestExecutor) ExecuteStream(ctx context.Context, a *Auth, r executor.Request, o executor.Options) (*executor.StreamResult, error) {
+	if _, err := e.Execute(ctx, a, r, o); err != nil {
+		return nil, err
+	}
+	ch := make(chan executor.StreamChunk, 1)
+	ch <- executor.StreamChunk{Payload: []byte(a.ID)}
+	close(ch)
+	return &executor.StreamResult{Chunks: ch}, nil
+}
+func (*codexPoolTestExecutor) Refresh(_ context.Context, a *Auth) (*Auth, error) { return a, nil }
+func (*codexPoolTestExecutor) HttpRequest(context.Context, *Auth, *http.Request) (*http.Response, error) {
+	return nil, fmt.Errorf("unexpected direct execution")
+}
+
+func TestPoolSchedulingPrefersCodexWebsocketAuths(t *testing.T) {
+	for _, alg := range []string{"round-robin", "weighted-round-robin", "fill-first", "quota-aware"} {
+		t.Run(alg, func(t *testing.T) {
+			m := NewManager(nil, &RoundRobinSelector{}, nil)
+			t.Cleanup(m.StopAutoRefresh)
+			exec := &codexPoolTestExecutor{}
+			m.RegisterExecutor(exec)
+
+			enabled := true
+			cfg := &config.Config{SDKConfig: config.SDKConfig{
+				AccountPools: config.AccountPoolsConfig{
+					Enabled: true,
+					Pools:   []config.AccountPool{{ID: "codex-pool", Name: "Codex Pool", Enabled: &enabled}},
+				},
+				PoolClients: []config.PoolClient{{ID: "client", APIKey: "test-key", AllowedPools: []string{"*"}}},
+			}}
+			m.SetConfig(cfg)
+			m.SetRetryConfig(0, 0, 0)
+
+			now := time.Now()
+			wsOff := &Auth{
+				ID:       "codex-ws-off",
+				Provider: "codex",
+				PoolID:   "codex-pool",
+				Status:   StatusActive,
+				Metadata: map[string]any{"pool_id": "codex-pool", "websockets": false},
+				Quota: QuotaState{ObservedAt: now, Signals: map[string]string{
+					"X-Codex-Primary-Used-Percent":          "10",
+					"X-Codex-Primary-Window-Minutes":        "300",
+					"X-Codex-Primary-Reset-After-Seconds":   "10000",
+					"X-Codex-Secondary-Used-Percent":        "10",
+					"X-Codex-Secondary-Window-Minutes":      "10080",
+					"X-Codex-Secondary-Reset-After-Seconds": "500000",
+				}},
+			}
+			wsOn := &Auth{
+				ID:       "codex-ws-on",
+				Provider: "codex",
+				PoolID:   "codex-pool",
+				Status:   StatusActive,
+				Metadata: map[string]any{"pool_id": "codex-pool", "websockets": true},
+				Quota: QuotaState{ObservedAt: now, Signals: map[string]string{
+					"X-Codex-Primary-Used-Percent":          "12",
+					"X-Codex-Primary-Window-Minutes":        "300",
+					"X-Codex-Primary-Reset-After-Seconds":   "10000",
+					"X-Codex-Secondary-Used-Percent":        "12",
+					"X-Codex-Secondary-Window-Minutes":      "10080",
+					"X-Codex-Secondary-Reset-After-Seconds": "500000",
+				}},
+			}
+			for _, a := range []*Auth{wsOff, wsOn} {
+				if _, err := m.Register(context.Background(), a); err != nil {
+					t.Fatal(err)
+				}
+				registry.GetGlobalRegistry().RegisterClient(a.ID, "codex", []*registry.ModelInfo{{ID: "gpt-5.4", Object: "model"}})
+				id := a.ID
+				t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+			}
+
+			policy := m.LegacyPoolPolicy("codex-pool")
+			policy.RulePreset = config.PoolRulePresetGPTRPMGuard
+			policy.RateLimit = config.PoolRateLimitPolicy{PerAccountRPM: 2, Burst: 0, MaxQueued: 0, MaxWait: "0s"}
+			policy.Selection = config.PoolSelectionPolicy{
+				Algorithm:         alg,
+				FallbackAlgorithm: "round-robin",
+				SoftLimitPercent:  90,
+				MaxQuotaAge:       "5m",
+			}
+			cfg.AccountPools.Pools[0].Scheduling = &config.PoolScheduling{
+				SchemaVersion:  1,
+				InstanceID:     "instance-codex-pool",
+				Revision:       1,
+				PolicyRevision: 1,
+				ActivePolicy:   policy,
+				Experiment:     config.PoolExperiment{Mode: "off"},
+			}
+			m.SetConfig(cfg)
+
+			wsCtx := executor.WithDownstreamWebsocket(poolTestContext("codex-pool"))
+			// First 2 WS requests must prefer codex-ws-on despite codex-ws-off sorting earlier and having 2% more quota.
+			for i := 0; i < 2; i++ {
+				resp, err := m.Execute(wsCtx, []string{"codex"}, executor.Request{Model: "gpt-5.4"}, executor.Options{})
+				if err != nil || string(resp.Payload) != "codex-ws-on" {
+					t.Fatalf("ws call %d expected codex-ws-on, got %q (%v)", i+1, string(resp.Payload), err)
+				}
+			}
+			// Once codex-ws-on hits 2/2 RPM, 3rd WS request spills over to codex-ws-off instead of failing.
+			resp3, err := m.Execute(wsCtx, []string{"codex"}, executor.Request{Model: "gpt-5.4"}, executor.Options{})
+			if err != nil || string(resp3.Payload) != "codex-ws-off" {
+				t.Fatalf("3rd ws call expected spillover to codex-ws-off, got %q (%v)", string(resp3.Payload), err)
+			}
+		})
 	}
 }

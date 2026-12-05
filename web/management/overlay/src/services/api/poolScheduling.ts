@@ -4,8 +4,10 @@ export type PoolRulePreset = 'default' | 'gpt-rpm-guard';
 
 export type PoolRateLimit = {
   'per-account-rpm': number;
+  burst?: number;
   'max-queued': number;
   'max-wait'?: string;
+  'affinity-wait'?: string;
 };
 
 export type PoolPolicy = {
@@ -157,8 +159,10 @@ export function makePolicyDraft(snapshot: WorkspaceSnapshot): PolicyDraft {
 }
 export const defaultGPTRPMGuardRateLimit: PoolRateLimit = {
   'per-account-rpm': 8,
+  burst: 2,
   'max-queued': 64,
   'max-wait': '15s',
+  'affinity-wait': '3s',
 };
 
 export function effectiveRulePreset(policy: PoolPolicy): PoolRulePreset {
@@ -170,12 +174,18 @@ export function applyRulePreset(policy: PoolPolicy, preset: PoolRulePreset): Poo
   const next = structuredClone(policy);
   if (preset === 'gpt-rpm-guard') {
     const current = next['rate-limit'];
+    const rpm =
+      current && current['per-account-rpm'] > 0
+        ? current['per-account-rpm']
+        : defaultGPTRPMGuardRateLimit['per-account-rpm'];
+    const burst =
+      current && current['per-account-rpm'] > 0 && current.burst !== undefined
+        ? Math.min(current.burst, rpm)
+        : Math.min(defaultGPTRPMGuardRateLimit.burst ?? 0, rpm);
     next['rule-preset'] = 'gpt-rpm-guard';
     next['rate-limit'] = {
-      'per-account-rpm':
-        current && current['per-account-rpm'] > 0
-          ? current['per-account-rpm']
-          : defaultGPTRPMGuardRateLimit['per-account-rpm'],
+      'per-account-rpm': rpm,
+      burst,
       'max-queued':
         current && current['per-account-rpm'] > 0
           ? current['max-queued']
@@ -184,6 +194,10 @@ export function applyRulePreset(policy: PoolPolicy, preset: PoolRulePreset): Poo
         current && current['per-account-rpm'] > 0 && current['max-wait']
           ? current['max-wait']
           : defaultGPTRPMGuardRateLimit['max-wait'],
+      'affinity-wait':
+        current && current['per-account-rpm'] > 0 && current['affinity-wait'] !== undefined
+          ? current['affinity-wait']
+          : defaultGPTRPMGuardRateLimit['affinity-wait'],
     };
     return next;
   }
