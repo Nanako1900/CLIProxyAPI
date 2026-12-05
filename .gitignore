@@ -36,6 +36,9 @@ docs/*
 !docs/account-pools-design.md
 !docs/account-pools.md
 !docs/claude-team-seat-entitlement_CN.md
+!docs/pool-scheduling-design_CN.md
+!docs/pool-scheduling-ui_CN.md
+!docs/pool-scheduling-implementation_CN.md
 !docs/websocket-tunnel.md
 !docs/websocket-tunnel_CN.md
 AGENTS.md
@@ -74,3 +77,6 @@ docker-compose.override.yml
 
 # Local LLM Wiki vault
 .llm-wiki
+
+# Local pool publication ledger
+.pool-scheduling/

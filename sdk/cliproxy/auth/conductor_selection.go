@@ -93,7 +93,7 @@ func (m *Manager) PluginSchedulerWantsAcrossPriorities() bool {
 
 func isBuiltInSelector(selector Selector) bool {
 	switch selector.(type) {
-	case *RoundRobinSelector, *WeightedRoundRobinSelector, *FillFirstSelector:
+	case *RoundRobinSelector, *WeightedRoundRobinSelector, *FillFirstSelector, *poolQuotaSelector:
 		return true
 	default:
 		return false
@@ -104,6 +104,7 @@ type requiredAuthKindContextKey struct{}
 type credentialPolicyContextKey struct{}
 
 type authSelectionEligibility struct {
+	poolPolicy       *compiledPoolPolicy
 	poolID           string
 	requiredKind     string
 	credentialPolicy string
@@ -129,6 +130,9 @@ func credentialPolicyFromContext(ctx context.Context) string {
 func authSelectionEligibilityForRequest(ctx context.Context, opts cliproxyexecutor.Options) authSelectionEligibility {
 	scope, _ := pool.FromContext(ctx)
 	eligibility := authSelectionEligibility{poolID: scope.ID, disallowFreeAuth: disallowFreeAuthFromMetadata(opts.Metadata)}
+	if state := scheduledRequest(ctx); state != nil {
+		eligibility.poolPolicy = state.compiled
+	}
 	if ctx != nil {
 		eligibility.requiredKind, _ = ctx.Value(requiredAuthKindContextKey{}).(string)
 		eligibility.credentialPolicy, _ = ctx.Value(credentialPolicyContextKey{}).(string)
@@ -142,6 +146,11 @@ func (e authSelectionEligibility) allows(auth *Auth) bool {
 	}
 	if e.poolID != "" && auth.AccountPoolID() != e.poolID {
 		return false
+	}
+	if e.poolPolicy != nil {
+		if _, allowed := e.poolPolicy.rule(auth); !allowed {
+			return false
+		}
 	}
 	if e.requiredKind != "" && auth.AuthKind() != e.requiredKind {
 		return false
@@ -1004,6 +1013,12 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 // unless session affinity or an across-priorities scheduler is active, in which case the selector
 // or scheduler additionally receives lower priority tiers.
 func (m *Manager) availableAuthsForSelector(ctx context.Context, selector Selector, auths []*Auth, provider, routeModel string, now time.Time, schedulerAcross bool, clientHeaders ...http.Header) (priorityAuths, selectorAuths []*Auth, err error) {
+	return m.availableAuthsForSelectorSnapshot(ctx, selector, auths, provider, routeModel, now, schedulerAcross, false, clientHeaders...)
+}
+
+// owned snapshots are already detached from Manager; native pool selectors may
+// reuse them without cloning every credential again for each experiment arm.
+func (m *Manager) availableAuthsForSelectorSnapshot(ctx context.Context, selector Selector, auths []*Auth, provider, routeModel string, now time.Time, schedulerAcross, owned bool, clientHeaders ...http.Header) (priorityAuths, selectorAuths []*Auth, err error) {
 	_, sessionAffinity := selector.(*SessionAffinitySelector)
 	if UnwrapWeightedRoundRobinSelector(selector) != nil {
 		// Exclude zero-weight credentials before priority selection, just as the
@@ -1016,7 +1031,9 @@ func (m *Manager) availableAuthsForSelector(ctx context.Context, selector Select
 		if err != nil {
 			return nil, nil, err
 		}
-		priorityAuths = cloneAuthSlice(priorityAuths)
+		if !owned {
+			priorityAuths = cloneAuthSlice(priorityAuths)
+		}
 		return priorityAuths, priorityAuths, nil
 	}
 
@@ -1026,7 +1043,9 @@ func (m *Manager) availableAuthsForSelector(ctx context.Context, selector Select
 	if errAcross != nil {
 		return nil, nil, errAcross
 	}
-	allAuths = cloneAuthSlice(allAuths)
+	if !owned {
+		allAuths = cloneAuthSlice(allAuths)
+	}
 
 	if schedulerAcross {
 		priorityAuths = allAuths
@@ -1922,6 +1941,9 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 	if err == nil {
 		return 0, false
 	}
+	if state := scheduledRequest(ctx); state != nil && state.attempts.Load() >= int64(state.policy.Retry.MaxAttemptsTotal) {
+		return 0, false
+	}
 	var homeBusy *HomeConcurrencyBusyError
 	if errors.As(err, &homeBusy) && homeBusy != nil {
 		return 0, false
@@ -1974,7 +1996,7 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 		if errors.As(err, &authErr) && authErr != nil && authErr.Code == "session_auth_unavailable" {
 			return 0, false
 		}
-		if boundAuthID, okBound := affinity.boundAuthForRequest(providers, model, opts); okBound {
+		if boundAuthID, okBound := affinity.boundAuthForContext(ctx, providers, model, opts); okBound {
 			if pinnedAuthID != "" && pinnedAuthID != boundAuthID {
 				return 0, false
 			}
@@ -2463,6 +2485,13 @@ func requestAwareCredSelectionRequired(ctx context.Context, auth *Auth, clientHe
 }
 
 func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, error) {
+	if m.poolSchedulingConfigured(ctx) {
+		if err := m.checkPoolScope(ctx); err != nil {
+			return nil, nil, err
+		}
+		selected, target, _, err := m.pickScheduledPool(ctx, []string{provider}, model, poolCallerOptions(ctx, opts), tried)
+		return selected, target, err
+	}
 	if errScope := m.checkPoolScope(ctx); errScope != nil {
 		return nil, nil, errScope
 	}
@@ -3219,6 +3248,9 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
 	if errScope := m.checkPoolScope(ctx); errScope != nil {
 		return nil, nil, "", errScope
+	}
+	if m.poolSchedulingConfigured(ctx) {
+		return m.pickScheduledPool(ctx, providers, model, opts, tried)
 	}
 	if m.quotaShadow.Load() == nil {
 		return m.pickNextMixedSelect(ctx, providers, model, opts, tried)

@@ -819,6 +819,9 @@ type ClaudeKey struct {
 	// Prefix optionally namespaces models for this credential (e.g., "teamA/claude-sonnet-4").
 	Prefix string `yaml:"prefix,omitempty" json:"prefix,omitempty"`
 
+	// SchedulingID is a stable host reference preserved across API key rotation.
+	SchedulingID string `yaml:"scheduling-id,omitempty" json:"scheduling-id,omitempty"`
+
 	// PoolID assigns this credential to one account pool.
 	PoolID string `yaml:"pool-id,omitempty" json:"pool-id,omitempty"`
 
@@ -947,6 +950,9 @@ type CodexKey struct {
 	// Prefix optionally namespaces models for this credential (e.g., "teamA/gpt-5-codex").
 	Prefix string `yaml:"prefix,omitempty" json:"prefix,omitempty"`
 
+	// SchedulingID is a stable host reference preserved across API key rotation.
+	SchedulingID string `yaml:"scheduling-id,omitempty" json:"scheduling-id,omitempty"`
+
 	// PoolID assigns this credential to one account pool.
 	PoolID string `yaml:"pool-id,omitempty" json:"pool-id,omitempty"`
 
@@ -1074,6 +1080,9 @@ type GeminiKey struct {
 	// Prefix optionally namespaces models for this credential (e.g., "teamA/gemini-3-pro-preview").
 	Prefix string `yaml:"prefix,omitempty" json:"prefix,omitempty"`
 
+	// SchedulingID is a stable host reference preserved across API key rotation.
+	SchedulingID string `yaml:"scheduling-id,omitempty" json:"scheduling-id,omitempty"`
+
 	// PoolID assigns this credential to one account pool.
 	PoolID string `yaml:"pool-id,omitempty" json:"pool-id,omitempty"`
 
@@ -1169,6 +1178,9 @@ type OpenAICompatibility struct {
 	// Prefix optionally namespaces model aliases for this provider (e.g., "teamA/kimi-k2").
 	Prefix string `yaml:"prefix,omitempty" json:"prefix,omitempty"`
 
+	// SchedulingID is a stable host reference preserved across API key rotation.
+	SchedulingID string `yaml:"scheduling-id,omitempty" json:"scheduling-id,omitempty"`
+
 	// PoolID assigns this credential to one account pool.
 	PoolID string `yaml:"pool-id,omitempty" json:"pool-id,omitempty"`
 
@@ -1205,6 +1217,8 @@ type OpenAICompatibility struct {
 
 // OpenAICompatibilityAPIKey represents an API key configuration with optional proxy setting.
 type OpenAICompatibilityAPIKey struct {
+	// SchedulingID is a stable host reference preserved across API key rotation.
+	SchedulingID string `yaml:"scheduling-id,omitempty" json:"scheduling-id,omitempty"`
 	// PoolID overrides the group; an explicit empty value leaves the key unassigned.
 	PoolID *string `yaml:"pool-id,omitempty" json:"pool-id,omitempty"`
 	// APIKey is the authentication key for accessing the external API services.

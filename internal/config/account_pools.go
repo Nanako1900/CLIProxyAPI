@@ -23,10 +23,11 @@ type PoolUnscopedConfig struct {
 }
 
 type AccountPool struct {
-	ID       string `yaml:"id" json:"id"`
-	Name     string `yaml:"name" json:"name"`
-	Enabled  *bool  `yaml:"enabled" json:"enabled"`
-	Strategy string `yaml:"strategy,omitempty" json:"strategy,omitempty"`
+	ID         string          `yaml:"id" json:"id"`
+	Name       string          `yaml:"name" json:"name"`
+	Enabled    *bool           `yaml:"enabled" json:"enabled"`
+	Strategy   string          `yaml:"strategy,omitempty" json:"strategy,omitempty"`
+	Scheduling *PoolScheduling `yaml:"scheduling,omitempty" json:"scheduling,omitempty"`
 }
 
 type PoolClient struct {
@@ -95,6 +96,14 @@ func (c *SDKConfig) ValidateAccountPools() error {
 		case "", "round-robin", "weighted-round-robin", "fill-first":
 		default:
 			return fmt.Errorf("invalid strategy for account pool %q", p.ID)
+		}
+		if p.Scheduling != nil {
+			if p.Strategy != "" {
+				return fmt.Errorf("account pool %q cannot combine strategy and scheduling", p.ID)
+			}
+			if err := p.Scheduling.Validate(); err != nil {
+				return fmt.Errorf("account pool %q: %w", p.ID, err)
+			}
 		}
 		pools[p.ID] = p
 	}
@@ -206,6 +215,9 @@ func (c *SDKConfig) PoolAccess(provider, principal, poolID string) bool {
 
 // ValidateAccountPools also validates config-backed credential membership.
 func (c *Config) ValidateAccountPools() error {
+	if err := c.validateSchedulingIDs(); err != nil {
+		return err
+	}
 	if err := c.SDKConfig.ValidateAccountPools(); err != nil {
 		return err
 	}
@@ -265,6 +277,55 @@ func validatePoolConfigNodes(node *yaml.Node) error {
 			var target AccountPoolsConfig
 			if err := value.Decode(&target); err != nil {
 				return fmt.Errorf("%s: %w", path, err)
+			}
+		}
+	}
+	return nil
+}
+
+func (c *Config) validateSchedulingIDs() error {
+	seen := map[string]bool{}
+	check := func(id string) error {
+		if id == "" {
+			return nil
+		}
+		if len(id) > 128 || seen[id] || strings.IndexFunc(id, func(r rune) bool { return r < 33 || r > 126 }) >= 0 {
+			return fmt.Errorf("invalid or duplicate scheduling-id")
+		}
+		seen[id] = true
+		return nil
+	}
+	for _, entries := range [][]CodexKey{c.CodexKey, c.XAIKey, c.MetaKey} {
+		for _, key := range entries {
+			if err := check(key.SchedulingID); err != nil {
+				return err
+			}
+		}
+	}
+	for _, entries := range [][]GeminiKey{c.GeminiKey, c.InteractionsKey} {
+		for _, key := range entries {
+			if err := check(key.SchedulingID); err != nil {
+				return err
+			}
+		}
+	}
+	for _, key := range c.ClaudeKey {
+		if err := check(key.SchedulingID); err != nil {
+			return err
+		}
+	}
+	for _, key := range c.VertexCompatAPIKey {
+		if err := check(key.SchedulingID); err != nil {
+			return err
+		}
+	}
+	for _, group := range c.OpenAICompatibility {
+		if err := check(group.SchedulingID); err != nil {
+			return err
+		}
+		for _, key := range group.APIKeyEntries {
+			if err := check(key.SchedulingID); err != nil {
+				return err
 			}
 		}
 	}

@@ -1,7 +1,13 @@
 import { apiClient } from './client';
 import { isRecord } from '@/utils/helpers';
 
-export type Pool = { id: string; name: string; enabled: boolean; strategy?: string };
+export type Pool = {
+  id: string;
+  name: string;
+  enabled: boolean;
+  strategy?: string;
+  scheduling?: unknown;
+};
 export type PoolRuntime = {
   state: 'disabled' | 'active' | 'restart_required' | 'home_unsupported';
   configured_enabled: boolean;

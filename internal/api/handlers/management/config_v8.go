@@ -224,6 +224,9 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 	if !h.validateAccountPoolRemoval(c, before, next) {
 		return
 	}
+	if !h.validatePoolSchedulingConfigEdit(c, before, next) {
+		return
+	}
 	normalized, _, finalCommented, errNormalize := config.NormalizeConfigLayoutSilent(data, true)
 	if errNormalize != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_config", "message": errNormalize.Error()})
