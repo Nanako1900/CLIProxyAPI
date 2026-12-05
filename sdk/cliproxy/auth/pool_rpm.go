@@ -4,7 +4,6 @@ import (
 	"context"
 	"math"
 	"net/http"
-	"sort"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -121,41 +120,55 @@ func (r *poolRPMReservation) refund() {
 	})
 }
 
-type poolRPMWaiter struct {
-	ready       chan struct{}
-	principal   string
-	eligibleIDs []string
-	eligibleSet map[string]struct{}
-	granted     bool
-	grantedAuth string
-	reservation *poolRPMReservation
-	err         error
+type poolRPMWaitOptions struct {
+	tierPriority map[string]int
+	preferredID  string
+	recheckAt    time.Time
+	strictPinned bool
 }
 
-// poolRPMLimiter enforces a per-account 60-second sliding-window RPM limit for one pool
-// and manages a fair, timer-driven wait queue when every eligible account is saturated.
+type poolRPMWaiter struct {
+	ready        chan struct{}
+	principal    string
+	eligibleIDs  []string
+	tierPriority map[string]int
+	preferredID  string
+	recheckAt    time.Time
+	strictPinned bool
+	granted      bool
+	recheck      bool
+	grantedAuth  string
+	reservation  *poolRPMReservation
+	err          error
+}
+
+// poolRPMLimiter enforces a per-account 60-second sliding-window RPM limit with optional
+// GCRA burst smoothing for one pool and manages a fair, timer-driven wait queue when
+// every eligible account is saturated.
 type poolRPMLimiter struct {
-	mu            sync.Mutex
-	policy        config.PoolRateLimitPolicy
-	closed        bool
-	nextToken     uint64
-	windows       map[string][]poolRPMEntry
-	queue         []*poolRPMWaiter
-	lastPrincipal string
-	wakeTimer     *time.Timer
-	wakeGen       uint64
-	nowFunc       func() time.Time
-	afterFunc     func(time.Duration, func()) *time.Timer
-	timerFunc     func(time.Duration) (<-chan time.Time, func())
-	onEnqueue     func()
+	mu           sync.Mutex
+	policy       config.PoolRateLimitPolicy
+	closed       bool
+	nextToken    uint64
+	dispatchSeq  uint64
+	windows      map[string][]poolRPMEntry
+	principalSeq map[string]uint64
+	queue        []*poolRPMWaiter
+	wakeTimer    *time.Timer
+	wakeGen      uint64
+	nowFunc      func() time.Time
+	afterFunc    func(time.Duration, func()) *time.Timer
+	timerFunc    func(time.Duration) (<-chan time.Time, func())
+	onEnqueue    func()
 }
 
 func newPoolRPMLimiter(policy config.PoolRateLimitPolicy) *poolRPMLimiter {
 	return &poolRPMLimiter{
-		policy:    policy,
-		windows:   make(map[string][]poolRPMEntry),
-		nowFunc:   time.Now,
-		afterFunc: time.AfterFunc,
+		policy:       policy,
+		windows:      make(map[string][]poolRPMEntry),
+		principalSeq: make(map[string]uint64),
+		nowFunc:      time.Now,
+		afterFunc:    time.AfterFunc,
 	}
 }
 
@@ -199,6 +212,7 @@ func (p *poolRPMLimiter) close() {
 		close(w.ready)
 	}
 	p.queue = nil
+	clear(p.principalSeq)
 }
 
 func (p *poolRPMLimiter) stopWakeTimerLocked() {
@@ -241,6 +255,86 @@ func (p *poolRPMLimiter) pruneAllIdleLocked(now time.Time) {
 	}
 }
 
+// pacingAllowAtForTimes computes the earliest instant GCRA burst smoothing permits
+// another request given an account's recent request timestamps. Recomputing directly
+// from active entries keeps refund() and live Burst/RPM updates exact without drift.
+func pacingAllowAtForTimes(times []time.Time, limit, burst int, now time.Time) time.Time {
+	if limit <= 0 || burst <= 0 || len(times) == 0 {
+		return time.Time{}
+	}
+	emission := poolRPMWindow / time.Duration(limit)
+	if emission <= 0 {
+		return time.Time{}
+	}
+	var tat time.Time
+	for _, at := range times {
+		if at.After(tat) {
+			tat = at.Add(emission)
+		} else {
+			tat = tat.Add(emission)
+		}
+	}
+	tau := time.Duration(burst-1) * emission
+	allowAt := tat.Add(-tau)
+	if allowAt.After(now) {
+		return allowAt
+	}
+	return time.Time{}
+}
+
+func (p *poolRPMLimiter) pacingAllowAtLocked(entries []poolRPMEntry, now time.Time) time.Time {
+	burst := p.policy.EffectiveBurst()
+	if burst <= 0 || len(entries) == 0 || p.policy.PerAccountRPM <= 0 {
+		return time.Time{}
+	}
+	emission := poolRPMWindow / time.Duration(p.policy.PerAccountRPM)
+	if emission <= 0 {
+		return time.Time{}
+	}
+	var tat time.Time
+	for _, entry := range entries {
+		if entry.at.After(tat) {
+			tat = entry.at.Add(emission)
+		} else {
+			tat = tat.Add(emission)
+		}
+	}
+	tau := time.Duration(burst-1) * emission
+	allowAt := tat.Add(-tau)
+	if allowAt.After(now) {
+		return allowAt
+	}
+	return time.Time{}
+}
+
+// nextReadyAtLocked returns the earliest instant authID can accept another request
+// under both the 60-second sliding window and optional GCRA burst smoothing.
+// A zero or non-future time means authID is ready immediately.
+func (p *poolRPMLimiter) nextReadyAtLocked(authID string, now time.Time) (time.Time, int) {
+	entries := p.pruneLocked(authID, now)
+	used := len(entries)
+	limit := p.policy.PerAccountRPM
+	if limit <= 0 {
+		return time.Time{}, used
+	}
+	var readyAt time.Time
+	if used >= limit {
+		excess := used - limit
+		if winReady := entries[excess].at.Add(poolRPMWindow); winReady.After(now) {
+			readyAt = winReady
+		}
+	}
+	if paceReady := p.pacingAllowAtLocked(entries, now); paceReady.After(readyAt) {
+		readyAt = paceReady
+	}
+	return readyAt, used
+}
+
+func (p *poolRPMLimiter) isReadyLocked(authID string, now time.Time) (bool, int) {
+	readyAt, used := p.nextReadyAtLocked(authID, now)
+	return readyAt.IsZero() || !readyAt.After(now), used
+}
+
 func (p *poolRPMLimiter) recordLocked(authID string, now time.Time) *poolRPMReservation {
 	p.nextToken++
 	token := p.nextToken
@@ -254,7 +348,23 @@ func (p *poolRPMLimiter) recordLocked(authID string, now time.Time) *poolRPMRese
 	}
 }
 
-// filterReady splits candidates into accounts with immediate RPM headroom and saturated accounts.
+// recordBypass records a committed upstream retry (e.g. 401 token refresh retry or
+// 501 fallback on the same credential) so the 60s window and pacing stay accurate
+// without aborting an active recovery.
+func (p *poolRPMLimiter) recordBypass(authID string, now time.Time) {
+	if p == nil || authID == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || !p.policy.Enabled() {
+		return
+	}
+	res := p.recordLocked(authID, now)
+	res.commit()
+}
+
+// filterReady splits candidates into accounts with immediate RPM+pacing headroom and saturated accounts.
 func (p *poolRPMLimiter) filterReady(candidates []*Auth, now time.Time) (ready []*Auth, saturated map[string]struct{}, limit int) {
 	if p == nil || len(candidates) == 0 {
 		return candidates, nil, 0
@@ -270,7 +380,7 @@ func (p *poolRPMLimiter) filterReady(candidates []*Auth, now time.Time) (ready [
 		if candidate == nil {
 			continue
 		}
-		if len(p.pruneLocked(candidate.ID, now)) < limit {
+		if ok, _ := p.isReadyLocked(candidate.ID, now); ok {
 			ready = append(ready, candidate)
 		} else {
 			if saturated == nil {
@@ -282,7 +392,7 @@ func (p *poolRPMLimiter) filterReady(candidates []*Auth, now time.Time) (ready [
 	return ready, saturated, limit
 }
 
-// tryReserve atomically claims one RPM slot on authID if headroom remains in the active window.
+// tryReserve atomically claims one RPM slot on authID if both window and pacing headroom remain.
 func (p *poolRPMLimiter) tryReserve(authID string, now time.Time) (*poolRPMReservation, bool) {
 	if p == nil {
 		return nil, true
@@ -295,7 +405,7 @@ func (p *poolRPMLimiter) tryReserve(authID string, now time.Time) (*poolRPMReser
 	if !p.policy.Enabled() {
 		return nil, true
 	}
-	if len(p.pruneLocked(authID, now)) >= p.policy.PerAccountRPM {
+	if ok, _ := p.isReadyLocked(authID, now); !ok {
 		return nil, false
 	}
 	return p.recordLocked(authID, now), true
@@ -351,24 +461,45 @@ func (p *poolRPMLimiter) nextSlotSeconds(authID string, now time.Time) int {
 }
 
 func (p *poolRPMLimiter) nextSlotSecondsLocked(authID string, now time.Time) int {
-	limit := p.policy.PerAccountRPM
-	if limit <= 0 {
+	readyAt, _ := p.nextReadyAtLocked(authID, now)
+	if readyAt.IsZero() || !readyAt.After(now) {
 		return 0
 	}
-	entries := p.pruneLocked(authID, now)
-	if len(entries) < limit {
-		return 0
-	}
-	excess := len(entries) - limit
-	wait := entries[excess].at.Add(poolRPMWindow).Sub(now)
-	if wait <= 0 {
-		return 0
-	}
+	wait := readyAt.Sub(now)
 	seconds := int(math.Ceil(wait.Seconds()))
 	if seconds < 1 {
 		return 1
 	}
 	return seconds
+}
+
+// isSaturated reports whether authID is currently blocked by either the 60s cap or GCRA pacing.
+func (p *poolRPMLimiter) isSaturated(authID string, now time.Time) bool {
+	if p == nil || authID == "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.policy.Enabled() {
+		return false
+	}
+	ok, _ := p.isReadyLocked(authID, now)
+	return !ok
+}
+
+// nextReadyDelay returns the predicted wait until authID can accept another request,
+// taking into account existing queued waiters ahead of it.
+func (p *poolRPMLimiter) nextReadyDelay(authID string, now time.Time) (time.Duration, bool) {
+	if p == nil || authID == "" {
+		return 0, false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.policy.Enabled() {
+		return 0, true
+	}
+	predicted, _, ok := p.predictWaitLocked([]string{authID}, now)
+	return predicted, ok
 }
 
 func (p *poolRPMLimiter) snapshot(now time.Time) (queued int, limit int, usedByAuth map[string]int) {
@@ -389,22 +520,19 @@ func (p *poolRPMLimiter) snapshotDetailed(now time.Time) (queued int, limit int,
 	}
 	usedByAuth = make(map[string]int, len(p.windows))
 	for authID := range p.windows {
-		if entries := p.pruneLocked(authID, now); len(entries) > 0 {
-			usedByAuth[authID] = len(entries)
-			if len(entries) >= limit {
-				excess := len(entries) - limit
-				wait := entries[excess].at.Add(poolRPMWindow).Sub(now)
-				if wait > 0 {
-					if resetSecondsByAuth == nil {
-						resetSecondsByAuth = make(map[string]int)
-					}
-					seconds := int(math.Ceil(wait.Seconds()))
-					if seconds < 1 {
-						seconds = 1
-					}
-					resetSecondsByAuth[authID] = seconds
-				}
+		readyAt, used := p.nextReadyAtLocked(authID, now)
+		if used > 0 {
+			usedByAuth[authID] = used
+		}
+		if !readyAt.IsZero() && readyAt.After(now) {
+			if resetSecondsByAuth == nil {
+				resetSecondsByAuth = make(map[string]int)
 			}
+			seconds := int(math.Ceil(readyAt.Sub(now).Seconds()))
+			if seconds < 1 {
+				seconds = 1
+			}
+			resetSecondsByAuth[authID] = seconds
 		}
 	}
 	return queued, limit, usedByAuth, resetSecondsByAuth
@@ -507,9 +635,37 @@ func (t *authRPMTracker) snapshot(now time.Time) map[string]int {
 	return out
 }
 
-func uniqueOrderedIDs(ids []string) ([]string, map[string]struct{}) {
+// wakeForReeval nudges non-pinned queued waiters to re-evaluate pool membership/health
+// when a cooling account recovers or a new healthy account joins the pool.
+func (p *poolRPMLimiter) wakeForReeval() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || len(p.queue) == 0 {
+		return
+	}
+	remaining := p.queue[:0]
+	woke := false
+	for _, w := range p.queue {
+		if w.strictPinned {
+			remaining = append(remaining, w)
+			continue
+		}
+		w.recheck = true
+		close(w.ready)
+		woke = true
+	}
+	p.queue = remaining
+	if woke {
+		p.armWakeTimerLocked(p.now())
+	}
+}
+
+func uniqueOrderedIDs(ids []string) []string {
 	if len(ids) == 0 {
-		return nil, nil
+		return nil
 	}
 	out := make([]string, 0, len(ids))
 	seen := make(map[string]struct{}, len(ids))
@@ -523,54 +679,116 @@ func uniqueOrderedIDs(ids []string) ([]string, map[string]struct{}) {
 		seen[id] = struct{}{}
 		out = append(out, id)
 	}
-	return out, seen
+	return out
 }
 
-func (p *poolRPMLimiter) contendingWaitersLocked(eligibleSet map[string]struct{}) int {
-	count := 0
+func pruneSimTimes(times []time.Time, at time.Time) []time.Time {
+	cutoff := at.Add(-poolRPMWindow)
+	drop := 0
+	for drop < len(times) && !times[drop].After(cutoff) {
+		drop++
+	}
+	if drop > 0 {
+		return times[drop:]
+	}
+	return times
+}
+
+func simNextSlotTime(times []time.Time, limit, burst int, from time.Time) time.Time {
+	active := pruneSimTimes(times, from)
+	slot := from
+	if len(active) >= limit {
+		if winReady := active[len(active)-limit].Add(poolRPMWindow); winReady.After(slot) {
+			slot = winReady
+		}
+	}
+	if paceReady := pacingAllowAtForTimes(active, limit, burst, from); paceReady.After(slot) {
+		slot = paceReady
+	}
+	return slot
+}
+
+func (p *poolRPMLimiter) earliestReleaseLocked(orderedIDs []string, now time.Time) (time.Duration, bool) {
+	limit := p.policy.PerAccountRPM
+	if limit <= 0 || len(orderedIDs) == 0 {
+		return 0, false
+	}
+	var earliestAt time.Time
+	for _, authID := range orderedIDs {
+		readyAt, _ := p.nextReadyAtLocked(authID, now)
+		if readyAt.IsZero() || !readyAt.After(now) {
+			return 0, true
+		}
+		if earliestAt.IsZero() || readyAt.Before(earliestAt) {
+			earliestAt = readyAt
+		}
+	}
+	if earliestAt.IsZero() {
+		return 0, false
+	}
+	d := earliestAt.Sub(now)
+	if d < 0 {
+		d = 0
+	}
+	return d, true
+}
+
+// predictWaitLocked simulates existing queued waiters against per-account 60s windows
+// and GCRA pacing so pinned/disjoint waiters do not inflate wait estimates for sibling accounts.
+func (p *poolRPMLimiter) predictWaitLocked(orderedIDs []string, now time.Time) (predicted time.Duration, earliest time.Duration, ok bool) {
+	limit := p.policy.PerAccountRPM
+	if limit <= 0 || len(orderedIDs) == 0 {
+		return 0, 0, false
+	}
+	burst := p.policy.EffectiveBurst()
+	earliest, okEarliest := p.earliestReleaseLocked(orderedIDs, now)
+	if !okEarliest {
+		return 0, 0, false
+	}
+	if len(p.queue) == 0 {
+		return earliest, earliest, true
+	}
+
+	sim := make(map[string][]time.Time, len(orderedIDs)+len(p.queue))
+	ensureSim := func(authID string) []time.Time {
+		if times, exists := sim[authID]; exists {
+			return times
+		}
+		entries := p.pruneLocked(authID, now)
+		times := make([]time.Time, len(entries), len(entries)+4)
+		for i, e := range entries {
+			times[i] = e.at
+		}
+		sim[authID] = times
+		return times
+	}
+
 	for _, w := range p.queue {
-		for id := range eligibleSet {
-			if _, overlap := w.eligibleSet[id]; overlap {
-				count++
-				break
+		bestID := ""
+		var bestSlot time.Time
+		for _, id := range w.eligibleIDs {
+			slot := simNextSlotTime(ensureSim(id), limit, burst, now)
+			if bestID == "" || slot.Before(bestSlot) {
+				bestID = id
+				bestSlot = slot
 			}
 		}
+		if bestID != "" {
+			updated := append(pruneSimTimes(sim[bestID], bestSlot), bestSlot)
+			sim[bestID] = updated
+		}
 	}
-	return count
-}
 
-// predictWaitLocked estimates when the (queuePos+1)-th slot across eligibleIDs will open.
-func (p *poolRPMLimiter) predictWaitLocked(eligibleIDs []string, queuePos int, now time.Time) (predicted time.Duration, earliest time.Duration, ok bool) {
-	limit := p.policy.PerAccountRPM
-	if limit <= 0 || len(eligibleIDs) == 0 {
-		return 0, 0, false
-	}
-	releaseTimes := make([]time.Time, 0, len(eligibleIDs)*limit)
-	for _, authID := range eligibleIDs {
-		entries := p.pruneLocked(authID, now)
-		if len(entries) < limit {
-			return 0, 0, true
-		}
-		excess := len(entries) - limit
-		for _, entry := range entries[excess:] {
-			releaseTimes = append(releaseTimes, entry.at.Add(poolRPMWindow))
+	var predictedAt time.Time
+	for _, id := range orderedIDs {
+		slot := simNextSlotTime(ensureSim(id), limit, burst, now)
+		if predictedAt.IsZero() || slot.Before(predictedAt) {
+			predictedAt = slot
 		}
 	}
-	if len(releaseTimes) == 0 {
-		return 0, 0, false
+	if predictedAt.IsZero() {
+		return 0, earliest, false
 	}
-	sort.Slice(releaseTimes, func(i, j int) bool { return releaseTimes[i].Before(releaseTimes[j]) })
-	earliest = releaseTimes[0].Sub(now)
-	if earliest < 0 {
-		earliest = 0
-	}
-	if queuePos < 0 {
-		queuePos = 0
-	}
-	cycleCap := len(releaseTimes)
-	fullCycles := queuePos / cycleCap
-	rem := queuePos % cycleCap
-	predictedAt := releaseTimes[rem].Add(time.Duration(fullCycles) * poolRPMWindow)
 	predicted = predictedAt.Sub(now)
 	if predicted < 0 {
 		predicted = 0
@@ -579,10 +797,14 @@ func (p *poolRPMLimiter) predictWaitLocked(eligibleIDs []string, queuePos int, n
 }
 
 func (p *poolRPMLimiter) wait(ctx context.Context, eligibleIDs []string, deadline time.Time) (string, *poolRPMReservation, error) {
+	return p.waitWithOptions(ctx, eligibleIDs, deadline, poolRPMWaitOptions{})
+}
+
+func (p *poolRPMLimiter) waitWithOptions(ctx context.Context, eligibleIDs []string, deadline time.Time, opts poolRPMWaitOptions) (string, *poolRPMReservation, error) {
 	if p == nil {
 		return "", nil, nil
 	}
-	orderedIDs, eligibleSet := uniqueOrderedIDs(eligibleIDs)
+	orderedIDs := uniqueOrderedIDs(eligibleIDs)
 	if len(orderedIDs) == 0 {
 		return "", nil, &poolError{"pool_no_eligible_accounts", http.StatusServiceUnavailable}
 	}
@@ -602,21 +824,20 @@ func (p *poolRPMLimiter) wait(ctx context.Context, eligibleIDs []string, deadlin
 		return "", nil, nil
 	}
 	// Re-check immediately under lock in case a slot opened before entering the queue.
-	for _, authID := range orderedIDs {
-		if len(p.pruneLocked(authID, now)) < p.policy.PerAccountRPM {
-			res := p.recordLocked(authID, now)
-			p.mu.Unlock()
-			return authID, res, nil
-		}
+	if authID, ok := p.bestReadyAuthLocked(orderedIDs, opts.tierPriority, opts.preferredID, now); ok {
+		res := p.recordLocked(authID, now)
+		p.mu.Unlock()
+		return authID, res, nil
 	}
-	contending := p.contendingWaitersLocked(eligibleSet)
-	predicted, earliest, okPredict := p.predictWaitLocked(orderedIDs, contending, now)
 	if p.policy.MaxQueued <= 0 || len(p.queue) >= p.policy.MaxQueued {
+		earliest, _ := p.earliestReleaseLocked(orderedIDs, now)
 		p.mu.Unlock()
 		return "", nil, newPoolRPMQueueFullError(earliest)
 	}
+	predicted, earliest, okPredict := p.predictWaitLocked(orderedIDs, now)
 	remaining := deadline.Sub(now)
-	if remaining <= 0 || (okPredict && predicted > remaining) {
+	hasEarlierRecheck := !opts.recheckAt.IsZero() && opts.recheckAt.After(now) && opts.recheckAt.Before(deadline)
+	if remaining <= 0 || (okPredict && predicted > remaining && !hasEarlierRecheck) {
 		retryHint := predicted
 		if retryHint <= 0 {
 			retryHint = earliest
@@ -626,10 +847,13 @@ func (p *poolRPMLimiter) wait(ctx context.Context, eligibleIDs []string, deadlin
 	}
 
 	w := &poolRPMWaiter{
-		ready:       make(chan struct{}),
-		principal:   pool.Namespace(ctx, "rpm"),
-		eligibleIDs: orderedIDs,
-		eligibleSet: eligibleSet,
+		ready:        make(chan struct{}),
+		principal:    pool.Namespace(ctx, "rpm"),
+		eligibleIDs:  orderedIDs,
+		tierPriority: opts.tierPriority,
+		preferredID:  opts.preferredID,
+		recheckAt:    opts.recheckAt,
+		strictPinned: opts.strictPinned,
 	}
 	p.queue = append(p.queue, w)
 	p.armWakeTimerLocked(now)
@@ -656,6 +880,9 @@ func (p *poolRPMLimiter) wait(ctx context.Context, eligibleIDs []string, deadlin
 		if w.err != nil {
 			return "", nil, w.err
 		}
+		if w.recheck {
+			return "", nil, nil
+		}
 		if err := ctx.Err(); err != nil {
 			w.reservation.refund()
 			return "", nil, err
@@ -665,7 +892,7 @@ func (p *poolRPMLimiter) wait(ctx context.Context, eligibleIDs []string, deadlin
 		return "", nil, p.cancelWaiter(w, ctx.Err())
 	case <-timeoutCh:
 		p.mu.Lock()
-		_, retryHint, _ := p.predictWaitLocked(orderedIDs, 0, p.now())
+		retryHint, _ := p.earliestReleaseLocked(orderedIDs, p.now())
 		p.mu.Unlock()
 		return "", nil, p.cancelWaiter(w, newPoolRPMWaitTimeoutError(retryHint))
 	}
@@ -690,14 +917,39 @@ func (p *poolRPMLimiter) cancelWaiter(w *poolRPMWaiter, fallbackErr error) error
 	return fallbackErr
 }
 
-func (p *poolRPMLimiter) firstReadyAuthLocked(eligibleIDs []string, now time.Time) (string, bool) {
-	limit := p.policy.PerAccountRPM
-	for _, authID := range eligibleIDs {
-		if len(p.pruneLocked(authID, now)) < limit {
-			return authID, true
+// bestReadyAuthLocked selects the best ready account from eligibleIDs:
+// an established session binding (preferredID) wins when ready, otherwise highest
+// priority tier first, then lowest active 60s RPM count (preserving eligibleIDs order on ties).
+func (p *poolRPMLimiter) bestReadyAuthLocked(eligibleIDs []string, tierPriority map[string]int, preferredID string, now time.Time) (string, bool) {
+	if preferredID != "" {
+		for _, authID := range eligibleIDs {
+			if authID == preferredID {
+				if ok, _ := p.isReadyLocked(authID, now); ok {
+					return authID, true
+				}
+				break
+			}
 		}
 	}
-	return "", false
+	bestID := ""
+	bestPriority := math.MinInt
+	bestUsed := math.MaxInt
+	for _, authID := range eligibleIDs {
+		ok, used := p.isReadyLocked(authID, now)
+		if !ok {
+			continue
+		}
+		priority := 0
+		if tierPriority != nil {
+			priority = tierPriority[authID]
+		}
+		if bestID == "" || priority > bestPriority || (priority == bestPriority && used < bestUsed) {
+			bestID = authID
+			bestPriority = priority
+			bestUsed = used
+		}
+	}
+	return bestID, bestID != ""
 }
 
 func (p *poolRPMLimiter) dispatchLocked(now time.Time) {
@@ -711,20 +963,25 @@ func (p *poolRPMLimiter) dispatchLocked(now time.Time) {
 			close(w.ready)
 		}
 		p.queue = nil
+		clear(p.principalSeq)
 		return
 	}
 	for len(p.queue) > 0 {
 		chosenIdx := -1
 		chosenAuth := ""
-		// Prefer a waiter from a different principal first for queue fairness.
-		for pass := 0; pass < 2 && chosenIdx < 0; pass++ {
-			for i, w := range p.queue {
-				if pass == 0 && w.principal == p.lastPrincipal {
-					continue
-				}
-				if authID, ok := p.firstReadyAuthLocked(w.eligibleIDs, now); ok {
-					chosenIdx = i
-					chosenAuth = authID
+		var bestPrincipalSeq uint64 = math.MaxUint64
+		for i, w := range p.queue {
+			authID, ok := p.bestReadyAuthLocked(w.eligibleIDs, w.tierPriority, w.preferredID, now)
+			if !ok {
+				continue
+			}
+			seq := p.principalSeq[w.principal]
+			if chosenIdx < 0 || seq < bestPrincipalSeq {
+				chosenIdx = i
+				chosenAuth = authID
+				bestPrincipalSeq = seq
+				if seq == 0 {
+					// First-seen principal in FIFO order cannot be beaten.
 					break
 				}
 			}
@@ -737,8 +994,24 @@ func (p *poolRPMLimiter) dispatchLocked(now time.Time) {
 		w.granted = true
 		w.grantedAuth = chosenAuth
 		w.reservation = p.recordLocked(chosenAuth, now)
-		p.lastPrincipal = w.principal
+		p.dispatchSeq++
+		p.principalSeq[w.principal] = p.dispatchSeq
 		close(w.ready)
+	}
+	if len(p.queue) > 0 {
+		remaining := p.queue[:0]
+		for _, w := range p.queue {
+			if !w.recheckAt.IsZero() && !w.recheckAt.After(now) {
+				w.recheck = true
+				close(w.ready)
+				continue
+			}
+			remaining = append(remaining, w)
+		}
+		p.queue = remaining
+	}
+	if len(p.queue) == 0 && len(p.principalSeq) > 256 {
+		clear(p.principalSeq)
 	}
 	p.armWakeTimerLocked(now)
 }
@@ -748,22 +1021,22 @@ func (p *poolRPMLimiter) armWakeTimerLocked(now time.Time) {
 	if p.closed || !p.policy.Enabled() || len(p.queue) == 0 {
 		return
 	}
-	limit := p.policy.PerAccountRPM
 	var earliest time.Time
 	seen := make(map[string]struct{})
 	for _, w := range p.queue {
+		if !w.recheckAt.IsZero() && (earliest.IsZero() || w.recheckAt.Before(earliest)) {
+			earliest = w.recheckAt
+		}
 		for _, authID := range w.eligibleIDs {
 			if _, ok := seen[authID]; ok {
 				continue
 			}
 			seen[authID] = struct{}{}
-			entries := p.pruneLocked(authID, now)
-			if len(entries) < limit {
+			candidateAt, _ := p.nextReadyAtLocked(authID, now)
+			if candidateAt.IsZero() || !candidateAt.After(now) {
 				earliest = now
 				break
 			}
-			excess := len(entries) - limit
-			candidateAt := entries[excess].at.Add(poolRPMWindow)
 			if earliest.IsZero() || candidateAt.Before(earliest) {
 				earliest = candidateAt
 			}

@@ -338,7 +338,11 @@ func (m *Manager) ExplainPool(id, model string, draft *config.PoolPolicy) (PoolE
 		selector = previewPoolSelector(r.selector)
 	}
 	if selector == nil {
-		selector = poolPolicySelector(policy, nil, nil)
+		var loadLookup poolLoadLookupFunc
+		if r != nil && r.rpm != nil {
+			loadLookup = m.poolLoadLookup(r.rpm)
+		}
+		selector = poolPolicySelector(policy, nil, nil, loadLookup)
 	}
 	defer func() {
 		if stoppable, ok := selector.(StoppableSelector); ok {
@@ -442,7 +446,7 @@ func (m *Manager) ExplainPool(id, model string, draft *config.PoolPolicy) (PoolE
 					}
 					item.CooldownSeconds = secs
 				}
-			} else if policy.RateLimit.Enabled() && r != nil && r.rpm != nil && rpmUsed >= policy.RateLimit.PerAccountRPM {
+			} else if policy.RateLimit.Enabled() && r != nil && r.rpm != nil && r.rpm.isSaturated(a.ID, r.rpm.now()) {
 				item.Reason = "rpm_limited"
 				item.Status = "rpm_limited"
 				rpmLimitedCount++
@@ -478,7 +482,8 @@ func (m *Manager) ExplainPool(id, model string, draft *config.PoolPolicy) (PoolE
 		_, available, err := m.availableAuthsForSelector(ctx, selector, auths, "mixed", model, now, false)
 		m.mu.RUnlock()
 		if err == nil {
-			picked, errPick := selector.Pick(selectorContextForAvailableAuths(ctx, selector, model), "mixed", selectionArgForSelector(selector, model), executor.Options{}, available)
+			explainCtx := withPoolTransportProvider(selectorContextForAvailableAuths(ctx, selector, model), singleSchedulingProvider(nil, available))
+			picked, errPick := selector.Pick(explainCtx, "mixed", selectionArgForSelector(selector, model), executor.Options{}, available)
 			if errPick == nil && picked != nil {
 				result.WouldSelect = PoolCredentialRef(picked)
 				result.Reason = "policy_pick"
@@ -560,6 +565,8 @@ func previewPoolSelector(selector Selector) Selector {
 		return &FillFirstSelector{}
 	case *poolQuotaSelector:
 		return &poolQuotaSelector{fallback: previewPoolSelector(s.fallback), policy: s.policy}
+	case *poolLoadBalancedSelector:
+		return &poolLoadBalancedSelector{fallback: previewPoolSelector(s.fallback), weighted: s.weighted, loadOf: s.loadOf}
 	case *WeightedRoundRobinSelector:
 		s.mu.Lock()
 		defer s.mu.Unlock()
