@@ -306,7 +306,10 @@ query-string proxies, missing proxies, HTTP proxies, and direct mode are rejecte
 Plugin login/import requests may omit `proxy_url` or pass an empty value. They
 retain their existing plugin/global network settings. If a proxy is supplied,
 it is validated as before and applies to that session. Plugin GET logins remain
-supported. Unknown provider IDs still return `404 provider_not_found`.
+supported. Unknown provider IDs still return `404 provider_not_found`. When a
+registered plugin auth provider explicitly reports that login is unsupported
+(for example, API-key-only plugins that register `AuthProvider` solely to parse
+credentials), `/oauth/auth-url` returns `501` with the redacted error message.
 The session proxy is used for provider requests and saved with the credential before
 activation. This does not configure the user's browser proxy. See
 [OAuth account proxies](oauth-account-proxies.md) for routing and User-Agent scope.

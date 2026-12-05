@@ -846,3 +846,42 @@ func TestPluginExecutorStream429CredentialScopedCoolsEntireCredential(t *testing
 		})
 	}
 }
+
+func TestRPCStartLoginPreservesUnsupportedErrorCode(t *testing.T) {
+	const wantMessage = "opencode-go login is unsupported; configure a manual api key"
+	raw, errMarshal := pluginabi.NewErrorEnvelope("unsupported", wantMessage)
+	if errMarshal != nil {
+		t.Fatalf("NewErrorEnvelope() error = %v", errMarshal)
+	}
+
+	adapter := &rpcPluginAdapter{
+		id:     "opencode-go-cliproxyapi",
+		client: staticEnvelopePluginClient{raw: raw},
+	}
+	host := newHostWithRecords(capabilityRecord{
+		id: "opencode-go-cliproxyapi",
+		plugin: pluginapi.Plugin{
+			Capabilities: pluginapi.Capabilities{
+				AuthProvider: rpcAuthProvider{
+					rpcPluginAdapter: adapter,
+					identifier:       "opencode-go",
+				},
+			},
+		},
+	})
+
+	_, handled, errStart := host.StartLogin(context.Background(), "opencode-go", "http://127.0.0.1:8317/v8/management/oauth/callback")
+	if !handled {
+		t.Fatal("StartLogin() handled = false, want true")
+	}
+	if errStart == nil {
+		t.Fatal("StartLogin() error = nil, want unsupported rpc error")
+	}
+	var codedErr interface{ ErrorCode() string }
+	if !errors.As(errStart, &codedErr) || codedErr == nil || codedErr.ErrorCode() != "unsupported" {
+		t.Fatalf("StartLogin() error code = %#v, want unsupported", errStart)
+	}
+	if errStart.Error() != wantMessage {
+		t.Fatalf("StartLogin() error = %q, want %q", errStart.Error(), wantMessage)
+	}
+}
