@@ -320,8 +320,16 @@ func (d *envProxyDialer) Dial(network, addr string) (net.Conn, error) {
 
 func (d *envProxyDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	probeURL := &url.URL{Scheme: "https", Host: addr}
-	if pURL, err := http.ProxyFromEnvironment(&http.Request{URL: probeURL}); err == nil && pURL != nil {
-		if proxyDialer, mode, errBuild := proxyutil.BuildDialer(pURL.String()); errBuild == nil && mode != proxyutil.ModeInherit && proxyDialer != nil {
+	pURL, errEnv := http.ProxyFromEnvironment(&http.Request{URL: probeURL})
+	if errEnv != nil {
+		return nil, fmt.Errorf("env proxy: %w", errEnv)
+	}
+	if pURL != nil {
+		proxyDialer, mode, errBuild := proxyutil.BuildDialer(pURL.String())
+		if errBuild != nil {
+			return nil, fmt.Errorf("invalid env proxy %q: %w", proxyutil.Redact(pURL.String()), errBuild)
+		}
+		if mode != proxyutil.ModeInherit && proxyDialer != nil {
 			if cd, ok := proxyDialer.(proxy.ContextDialer); ok {
 				return cd.DialContext(ctx, network, addr)
 			}

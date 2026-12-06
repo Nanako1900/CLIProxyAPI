@@ -63,7 +63,7 @@ func ConvertGeminiRequestToCodex(modelName string, inputRawJSON []byte, _ bool) 
 		}
 	}
 
-	// helper for generating paired call IDs in the form: call_gemini_<seq>
+	// helper for generating paired call IDs in the form: call_<seq>
 	// Gemini uses sequential pairing across possibly multiple in-flight
 	// functionCalls, so we keep a FIFO queue of generated call IDs and
 	// consume them in order when functionResponses arrive.
@@ -246,7 +246,7 @@ func ConvertGeminiRequestToCodex(modelName string, inputRawJSON []byte, _ bool) 
 					id := getGeminiCallID(fc)
 					if id == "" {
 						callCounter++
-						id = fmt.Sprintf("call_gemini_%016d", callCounter)
+						id = fmt.Sprintf("call_%016d", callCounter)
 					}
 					_ = fnDoc.Set("call_id", id)
 					pendingCallIDs = append(pendingCallIDs, id)
@@ -274,7 +274,7 @@ func ConvertGeminiRequestToCodex(modelName string, inputRawJSON []byte, _ bool) 
 						pendingCallIDs = pendingCallIDs[1:]
 					} else {
 						callCounter++
-						id = fmt.Sprintf("call_gemini_%016d", callCounter)
+						id = fmt.Sprintf("call_%016d", callCounter)
 					}
 					if len(audioItems) > 0 {
 						pendingToolAudioRelay = append(pendingToolAudioRelay, codexGeminiToolAudioGroup{

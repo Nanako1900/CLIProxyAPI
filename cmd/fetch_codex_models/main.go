@@ -133,7 +133,7 @@ func main() {
 
 	fmt.Printf("Using auth: id=%s label=%s\n", chosen.ID, chosen.Label)
 
-	accessToken, refreshed, err := ensureAccessToken(ctx, fileStore, chosen)
+	accessToken, refreshed, err := ensureAccessToken(ctx, cfg, fileStore, chosen)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: failed to prepare codex access token: %v\n", err)
 		os.Exit(1)
@@ -144,7 +144,7 @@ func main() {
 
 	fmt.Println("Fetching Codex model list from upstream...")
 
-	raw, count, err := fetchModels(ctx, chosen, accessToken, clientVersion)
+	raw, count, err := fetchModels(ctx, cfg, chosen, accessToken, clientVersion)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: failed to fetch codex models: %v\n", err)
 		os.Exit(1)
@@ -183,7 +183,7 @@ func findCodexAuth(auths []*coreauth.Auth) *coreauth.Auth {
 	return nil
 }
 
-func ensureAccessToken(ctx context.Context, store *sdkauth.FileTokenStore, auth *coreauth.Auth) (string, bool, error) {
+func ensureAccessToken(ctx context.Context, cfg *config.Config, store *sdkauth.FileTokenStore, auth *coreauth.Auth) (string, bool, error) {
 	accessToken := metaStringValue(auth.Metadata, "access_token")
 	if accessToken != "" {
 		if expiresAt, ok := auth.ExpirationTime(); !ok || time.Now().Add(accessTokenRefreshLeeway).Before(expiresAt) {
@@ -203,7 +203,7 @@ func ensureAccessToken(ctx context.Context, store *sdkauth.FileTokenStore, auth 
 	if errJournal != nil {
 		return "", false, errJournal
 	}
-	svc := codexauth.NewCodexAuthWithProxyURL(nil, auth.ProxyURL)
+	svc := codexauth.NewCodexAuthWithProxyURL(cfg, auth.ProxyURL)
 	svc.SetRefreshJournal(journal)
 	tokenData, errRefresh := svc.RefreshTokensWithRetry(ctx, refreshToken, 3)
 	if errRefresh != nil {
@@ -253,7 +253,7 @@ func ensureAccessToken(ctx context.Context, store *sdkauth.FileTokenStore, auth 
 	return tokenData.AccessToken, true, nil
 }
 
-func fetchModels(ctx context.Context, auth *coreauth.Auth, accessToken, clientVersion string) ([]byte, int, error) {
+func fetchModels(ctx context.Context, cfg *config.Config, auth *coreauth.Auth, accessToken, clientVersion string) ([]byte, int, error) {
 	modelsURL, errURL := codexModelsURL(clientVersion)
 	if errURL != nil {
 		return nil, 0, errURL
@@ -263,11 +263,20 @@ func fetchModels(ctx context.Context, auth *coreauth.Auth, accessToken, clientVe
 	if errReq != nil {
 		return nil, 0, errReq
 	}
-	httpReq.Close = true
+	ua := defaultCodexUserAgent
+	originator := defaultCodexOriginator
+	if cfg != nil {
+		if configuredUA := strings.TrimSpace(cfg.CodexHeaderDefaults.UserAgent); configuredUA != "" {
+			ua = configuredUA
+		}
+		if configuredOrig := strings.TrimSpace(cfg.CodexHeaderDefaults.Originator); configuredOrig != "" {
+			originator = configuredOrig
+		}
+	}
 	httpReq.Header.Set("Accept", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+accessToken)
-	httpReq.Header.Set("Originator", defaultCodexOriginator)
-	httpReq.Header.Set("User-Agent", defaultCodexUserAgent)
+	httpReq.Header.Set("Originator", originator)
+	httpReq.Header.Set("User-Agent", ua)
 	if accountID := metaStringValue(auth.Metadata, "account_id"); accountID != "" {
 		httpReq.Header.Set("Chatgpt-Account-Id", accountID)
 	}
@@ -275,11 +284,18 @@ func fetchModels(ctx context.Context, auth *coreauth.Auth, accessToken, clientVe
 		util.ApplyCustomHeadersFromAttrs(httpReq, auth.Attributes)
 	}
 
-	httpClient := &http.Client{}
+	proxyURL := ""
 	if auth != nil {
-		if transport, _, errProxy := proxyutil.BuildHTTPTransport(auth.ProxyURL); errProxy == nil && transport != nil {
-			httpClient.Transport = transport
+		proxyURL = strings.TrimSpace(auth.ProxyURL)
+	}
+	if proxyURL != "" {
+		if _, errParse := proxyutil.Parse(proxyURL); errParse != nil {
+			return nil, 0, fmt.Errorf("invalid auth proxy_url: %w", errParse)
 		}
+	}
+	httpClient, errClient := codexauth.NewCodexOAuthHTTPClient(cfg, proxyURL)
+	if errClient != nil {
+		return nil, 0, fmt.Errorf("build codex http client: %w", errClient)
 	}
 
 	httpResp, errDo := httpClient.Do(httpReq)

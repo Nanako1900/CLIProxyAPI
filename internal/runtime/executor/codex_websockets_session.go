@@ -628,6 +628,9 @@ func detachMismatchedWebsocketSessionConn(sess *codexWebsocketSession, authID st
 	closer := sess.connCloser
 	sess.lifecycle = nil
 	sess.lifecycleModel = ""
+	sess.authID = ""
+	sess.wsURL = ""
+	sess.proxyURL = ""
 	sess.conn = nil
 	sess.connCloser = nil
 	sess.connCfg = nil
@@ -1102,6 +1105,9 @@ func (e *CodexWebsocketsExecutor) invalidateUpstreamConnWithNotify(sess *codexWe
 	closer := sess.connCloser
 	sess.lifecycle = nil
 	sess.lifecycleModel = ""
+	sess.authID = ""
+	sess.wsURL = ""
+	sess.proxyURL = ""
 	sess.conn = nil
 	sess.connCloser = nil
 	sess.connCfg = nil
@@ -1237,6 +1243,9 @@ func closeCodexWebsocketSession(sess *codexWebsocketSession, reason string) {
 	closer := sess.connCloser
 	sess.lifecycle = nil
 	sess.lifecycleModel = ""
+	sess.authID = ""
+	sess.wsURL = ""
+	sess.proxyURL = ""
 	sess.conn = nil
 	sess.connCloser = nil
 	sess.connCfg = nil

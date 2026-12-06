@@ -212,8 +212,9 @@ func (h *Handler) APICall(c *gin.Context) {
 		req.Host = hostOverride
 	}
 
+	cfg := h.configSnapshot()
 	provider := detectAPICallProvider(parsedURL, auth)
-	applyAPICallProviderHeaders(req, provider, h.cfg, auth)
+	applyAPICallProviderHeaders(req, provider, cfg, auth)
 
 	resolvedProxy, errProxy := h.resolveAPICallProxyURL(auth, requestProxyURL)
 	if errProxy != nil {
@@ -896,8 +897,8 @@ func (h *Handler) apiCallTransport(auth *coreauth.Auth, requestProxyURL string) 
 
 // resolveAPICallProxyURL resolves the effective proxy URL with strict priority:
 // requestProxyURL > auth.ProxyURL > API-key config proxy > global cfg.ProxyURL.
-// If an explicit proxy was configured but every candidate is invalid, it fails
-// closed with an error instead of silently falling back to the host IP.
+// If the highest-priority configured proxy is invalid, it fails closed with an
+// error instead of silently falling back to a lower-priority proxy or host IP.
 func (h *Handler) resolveAPICallProxyURL(auth *coreauth.Auth, requestProxyURL string) (string, error) {
 	if proxyStr := strings.TrimSpace(requestProxyURL); proxyStr != "" {
 		if _, errParse := proxyutil.Parse(proxyStr); errParse != nil {
@@ -906,33 +907,30 @@ func (h *Handler) resolveAPICallProxyURL(auth *coreauth.Auth, requestProxyURL st
 		return proxyStr, nil
 	}
 
-	var candidates []string
+	cfg := h.configSnapshot()
 	if auth != nil {
 		if proxyStr := strings.TrimSpace(auth.ProxyURL); proxyStr != "" {
-			candidates = append(candidates, proxyStr)
+			if _, errParse := proxyutil.Parse(proxyStr); errParse != nil {
+				return "", fmt.Errorf("invalid credential proxy: %w", errParse)
+			}
+			return proxyStr, nil
 		}
-		if h != nil && h.cfg != nil {
-			if proxyStr := strings.TrimSpace(proxyURLFromAPIKeyConfig(h.cfg, auth)); proxyStr != "" {
-				candidates = append(candidates, proxyStr)
+		if cfg != nil {
+			if proxyStr := strings.TrimSpace(proxyURLFromAPIKeyConfig(cfg, auth)); proxyStr != "" {
+				if _, errParse := proxyutil.Parse(proxyStr); errParse != nil {
+					return "", fmt.Errorf("invalid api-key proxy: %w", errParse)
+				}
+				return proxyStr, nil
 			}
 		}
 	}
-	if h != nil && h.cfg != nil {
-		if proxyStr := strings.TrimSpace(h.cfg.ProxyURL); proxyStr != "" {
-			candidates = append(candidates, proxyStr)
+	if cfg != nil {
+		if proxyStr := strings.TrimSpace(cfg.ProxyURL); proxyStr != "" {
+			if _, errParse := proxyutil.Parse(proxyStr); errParse != nil {
+				return "", fmt.Errorf("invalid global proxy: %w", errParse)
+			}
+			return proxyStr, nil
 		}
-	}
-
-	var lastErr error
-	for _, candidate := range candidates {
-		if _, errParse := proxyutil.Parse(candidate); errParse == nil {
-			return candidate, nil
-		} else {
-			lastErr = errParse
-		}
-	}
-	if len(candidates) > 0 {
-		return "", fmt.Errorf("no valid configured proxy available: %w", lastErr)
 	}
 	return "", nil
 }
@@ -961,15 +959,16 @@ func (h *Handler) apiCallTransportForProxy(resolvedProxy string) http.RoundTripp
 }
 
 func (h *Handler) apiCallProviderTransport(parsedURL *url.URL, provider, resolvedProxy string) http.RoundTripper {
+	cfg := h.configSnapshot()
 	if parsedURL != nil && strings.EqualFold(parsedURL.Scheme, "https") {
 		switch provider {
 		case "codex":
-			return helps.NewCodexAPICallTransport(h.cfg, resolvedProxy)
+			return helps.NewCodexAPICallTransport(cfg, resolvedProxy)
 		case "claude":
 			return helps.NewClaudeAPICallTransport(resolvedProxy)
 		case "gemini":
-			if h.cfg != nil && (len(h.cfg.GeminiHeaderDefaults.HeaderOrder) > 0 || h.cfg.GeminiHeaderDefaults.ForceHTTP1) {
-				return helps.NewGeminiAPICallTransport(h.cfg, resolvedProxy)
+			if cfg != nil && (len(cfg.GeminiHeaderDefaults.HeaderOrder) > 0 || cfg.GeminiHeaderDefaults.ForceHTTP1) {
+				return helps.NewGeminiAPICallTransport(cfg, resolvedProxy)
 			}
 		}
 	}
@@ -990,8 +989,9 @@ func detectAPICallProvider(parsedURL *url.URL, auth *coreauth.Auth) string {
 		}
 	}
 	if parsedURL != nil {
-		switch strings.ToLower(strings.TrimSpace(parsedURL.Hostname())) {
-		case "chatgpt.com", "auth.openai.com":
+		host := strings.TrimRight(strings.ToLower(strings.TrimSpace(parsedURL.Hostname())), ".")
+		switch host {
+		case "chatgpt.com", "auth.openai.com", "api.openai.com":
 			return "codex"
 		case "api.anthropic.com", "platform.claude.com":
 			return "claude"
@@ -1006,18 +1006,52 @@ func detectAPICallProvider(parsedURL *url.URL, auth *coreauth.Auth) string {
 
 // applyAPICallProviderHeaders strongly enforces the operator's configured
 // User-Agent and identity headers on management APICall requests (quota
-// refreshes, reset grants, reset credits) so stale frontend defaults or
-// Go-http-client never leak to upstream providers.
+// refreshes, reset grants, reset credits) so stale frontend defaults,
+// browser headers, or Go-http-client never leak to upstream providers.
 func applyAPICallProviderHeaders(req *http.Request, provider string, cfg *config.Config, auth *coreauth.Auth) {
 	if req == nil {
 		return
 	}
 	switch provider {
 	case "codex":
-		if helps.ResolveCodexUserAgentForAuth(cfg, auth) != "" {
+		for _, drop := range []string{
+			"Referer", "Origin",
+			"Sec-Fetch-Site", "Sec-Fetch-Mode", "Sec-Fetch-Dest",
+			"Sec-Ch-Ua", "Sec-Ch-Ua-Mobile", "Sec-Ch-Ua-Platform",
+			"Connection", "Keep-Alive", "Proxy-Connection",
+		} {
+			for k := range req.Header {
+				if strings.EqualFold(k, drop) {
+					delete(req.Header, k)
+				}
+			}
+		}
+		hasCodexDefaults := helps.ResolveCodexUserAgentForAuth(cfg, auth) != "" ||
+			(cfg != nil && (strings.TrimSpace(cfg.CodexHeaderDefaults.Originator) != "" ||
+				strings.TrimSpace(cfg.CodexHeaderDefaults.BetaFeatures) != "" ||
+				strings.TrimSpace(cfg.CodexHeaderDefaults.AcceptEncoding) != "" ||
+				len(cfg.CodexHeaderDefaults.ExtraHeaders) > 0))
+		if hasCodexDefaults {
 			helps.ApplyCodexUALabHeadersForAuth(req.Header, cfg, auth)
-		} else if strings.TrimSpace(req.Header.Get("User-Agent")) == "" {
-			req.Header.Set("User-Agent", "")
+		}
+		if helps.ResolveCodexUserAgentForAuth(cfg, auth) == "" {
+			uaLower := strings.ToLower(strings.TrimSpace(req.Header.Get("User-Agent")))
+			if uaLower == "" || strings.HasPrefix(uaLower, "mozilla/") || strings.HasPrefix(uaLower, "curl/") || strings.HasPrefix(uaLower, "go-http-client/") {
+				req.Header.Set("User-Agent", "")
+			}
+		}
+		host := ""
+		if req.URL != nil {
+			host = strings.TrimRight(strings.ToLower(strings.TrimSpace(req.URL.Hostname())), ".")
+		}
+		if host == "auth.openai.com" {
+			req.Header.Del("X-Codex-Beta-Features")
+			req.Header.Del("Originator")
+		}
+		if host == "chatgpt.com" && auth != nil && auth.AuthKind() != coreauth.AuthKindAPIKey && strings.TrimSpace(req.Header.Get("Chatgpt-Account-Id")) == "" {
+			if acctID, ok := auth.Metadata["account_id"].(string); ok && strings.TrimSpace(acctID) != "" {
+				req.Header.Set("Chatgpt-Account-Id", strings.TrimSpace(acctID))
+			}
 		}
 	case "claude":
 		if ua := helps.ResolveClaudeEffectiveUserAgent(cfg, auth); ua != "" {

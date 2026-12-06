@@ -705,7 +705,7 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, stream, 
 
 	// Map Claude output_config.format to Codex Responses text.format.
 	if format := rootResult.Get("output_config.format"); format.IsObject() && format.Get("type").String() == "json_schema" && format.Get("schema").IsObject() {
-		name := "cli_proxy_structured_output"
+		name := "response_schema"
 		if n := format.Get("name").String(); n != "" {
 			name = n
 		}

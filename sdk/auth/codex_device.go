@@ -17,7 +17,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/browser"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -77,15 +76,9 @@ func (a *CodexAuthenticator) loginWithDeviceFlow(ctx context.Context, cfg *confi
 		ctx = context.Background()
 	}
 
-	httpClient := &http.Client{}
-	if cfg != nil && strings.TrimSpace(cfg.ProxyURL) != "" {
-		transport, _, errProxy := proxyutil.BuildHTTPTransport(cfg.ProxyURL)
-		if errProxy != nil {
-			return nil, fmt.Errorf("codex device flow: invalid proxy %q: %w", proxyutil.Redact(cfg.ProxyURL), errProxy)
-		}
-		if transport != nil {
-			httpClient.Transport = transport
-		}
+	httpClient, errClient := codex.NewCodexOAuthHTTPClient(cfg, "")
+	if errClient != nil {
+		return nil, fmt.Errorf("codex device flow: %w", errClient)
 	}
 	userAgent := codexDeviceUserAgent(cfg)
 

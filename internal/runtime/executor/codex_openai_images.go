@@ -118,10 +118,14 @@ func (e *CodexExecutor) executeOpenAIImage(ctx context.Context, auth *cliproxyau
 		return resp, errCache
 	}
 	reporter.SetTranslatedReasoningEffort(body, "codex")
+	useSIWC := codexUseSIWCForRequest(ctx, auth, opts.Headers)
 	prepareHeaders := func(request *http.Request) {
 		applyCodexHeaders(request, auth, apiKey, true, e.cfg, opts.Headers)
-		applyModelHeaderOverrides(request.Header, mainModel)
-		helps.ApplyConfiguredUserAgent(request.Context(), request.Header, e.cfg, auth, "codex", opts.Headers)
+		applyCodexRoutingHint(ctx, request.Header, auth, mainModel, body, opts.Headers)
+		if !useSIWC {
+			applyModelHeaderOverrides(request.Header, mainModel)
+			helps.ApplyConfiguredUserAgent(request.Context(), request.Header, e.cfg, auth, "codex", opts.Headers)
+		}
 		alignCodexContentEncoding(request)
 	}
 	prepareHeaders(httpReq)
@@ -229,10 +233,14 @@ func (e *CodexExecutor) executeOpenAIImageStream(ctx context.Context, auth *clip
 		return nil, errCache
 	}
 	reporter.SetTranslatedReasoningEffort(body, "codex")
+	useSIWC := codexUseSIWCForRequest(ctx, auth, opts.Headers)
 	prepareHeaders := func(request *http.Request) {
 		applyCodexHeaders(request, auth, apiKey, true, e.cfg, opts.Headers)
-		applyModelHeaderOverrides(request.Header, mainModel)
-		helps.ApplyConfiguredUserAgent(request.Context(), request.Header, e.cfg, auth, "codex", opts.Headers)
+		applyCodexRoutingHint(ctx, request.Header, auth, mainModel, body, opts.Headers)
+		if !useSIWC {
+			applyModelHeaderOverrides(request.Header, mainModel)
+			helps.ApplyConfiguredUserAgent(request.Context(), request.Header, e.cfg, auth, "codex", opts.Headers)
+		}
 		alignCodexContentEncoding(request)
 	}
 	prepareHeaders(httpReq)
@@ -362,20 +370,19 @@ func (e *CodexExecutor) executeDirectOpenAIImage(ctx context.Context, auth *clip
 	reporter.SetTranslatedReasoningEffort(body, "openai")
 
 	url := strings.TrimSuffix(baseURL, "/") + endpointPath
-	httpReq, body, errCache := e.cacheHelper(ctx, sdktranslator.FromString(codexOpenAIImageSourceFormat), url, req, body, auth, opts.Headers)
-	if errCache != nil {
-		return resp, errCache
-	}
 	payloadOpts := opts
 	payloadOpts.SourceFormat = sdktranslator.FromString(codexOpenAIImageSourceFormat)
 	body, contentType, errPrepare = helps.ApplyMediaPayloadConfig(e.cfg, e.Identifier(), model, "openai", body, contentType, req, payloadOpts)
 	if errPrepare != nil {
 		return resp, errPrepare
 	}
-	httpReq.Body = io.NopCloser(bytes.NewReader(body))
+	httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if errReq != nil {
+		return resp, errReq
+	}
 	httpReq.ContentLength = int64(len(body))
 	httpReq.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
-	httpReq.Header.Del("Content-Encoding")
+	httpReq.Header.Set("Accept-Encoding", "gzip, deflate, br, zstd")
 	prepareHeaders := func(request *http.Request) {
 		applyCodexDirectImageHeaders(request, auth, apiKey, false, e.cfg, opts.Headers)
 		applyModelHeaderOverrides(request.Header, model)
@@ -436,20 +443,19 @@ func (e *CodexExecutor) executeDirectOpenAIImageStream(ctx context.Context, auth
 	reporter.SetTranslatedReasoningEffort(body, "openai")
 
 	url := strings.TrimSuffix(baseURL, "/") + endpointPath
-	httpReq, body, errCache := e.cacheHelper(ctx, sdktranslator.FromString(codexOpenAIImageSourceFormat), url, req, body, auth, opts.Headers)
-	if errCache != nil {
-		return nil, errCache
-	}
 	payloadOpts := opts
 	payloadOpts.SourceFormat = sdktranslator.FromString(codexOpenAIImageSourceFormat)
 	body, contentType, errPrepare = helps.ApplyMediaPayloadConfig(e.cfg, e.Identifier(), model, "openai", body, contentType, req, payloadOpts)
 	if errPrepare != nil {
 		return nil, errPrepare
 	}
-	httpReq.Body = io.NopCloser(bytes.NewReader(body))
+	httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if errReq != nil {
+		return nil, errReq
+	}
 	httpReq.ContentLength = int64(len(body))
 	httpReq.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
-	httpReq.Header.Del("Content-Encoding")
+	httpReq.Header.Set("Accept-Encoding", "gzip, deflate, br, zstd")
 	prepareHeaders := func(request *http.Request) {
 		applyCodexDirectImageHeaders(request, auth, apiKey, true, e.cfg, opts.Headers)
 		applyModelHeaderOverrides(request.Header, model)

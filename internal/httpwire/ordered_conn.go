@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 const maxBufferedRequestHeader = 1 << 20
@@ -26,6 +27,77 @@ func NewOrderedRequestConn(conn net.Conn, order RequestHeaderOrder) net.Conn {
 		return conn
 	}
 	return &orderedRequestConn{Conn: conn, order: order}
+}
+
+// NewSingleRequestOrderedConn wraps conn and rewrites ONLY the first HTTP/1.1
+// request header block (up to the first \r\n\r\n), then permanently passes all
+// subsequent writes directly to conn without inspection. This is safe for
+// WebSocket upgrades, where arbitrary binary/compressed frames follow the
+// initial HTTP/1.1 Upgrade handshake.
+func NewSingleRequestOrderedConn(conn net.Conn, order RequestHeaderOrder) net.Conn {
+	if conn == nil || order == nil {
+		return conn
+	}
+	return &singleRequestOrderedConn{Conn: conn, order: order}
+}
+
+type singleRequestOrderedConn struct {
+	net.Conn
+	order RequestHeaderOrder
+
+	done atomic.Bool
+	mu   sync.Mutex
+	buf  []byte
+}
+
+func (c *singleRequestOrderedConn) Write(p []byte) (int, error) {
+	if c.done.Load() {
+		return c.Conn.Write(p)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.done.Load() {
+		return c.Conn.Write(p)
+	}
+
+	originalLength := len(p)
+	if len(c.buf)+len(p) > maxBufferedRequestHeader {
+		// Safety fallback: flush buffered bytes untouched and disable interception.
+		combined := append(c.buf, p...)
+		c.buf = nil
+		c.done.Store(true)
+		n, err := writeAll(c.Conn, combined)
+		if err != nil {
+			if n > originalLength {
+				return originalLength, err
+			}
+			return n, err
+		}
+		return originalLength, nil
+	}
+
+	c.buf = append(c.buf, p...)
+	headerEnd := bytes.Index(c.buf, []byte("\r\n\r\n"))
+	if headerEnd < 0 {
+		return originalLength, nil
+	}
+
+	headerEnd += len("\r\n\r\n")
+	header := c.buf[:headerEnd]
+	trailing := c.buf[headerEnd:]
+	c.buf = nil
+	c.done.Store(true)
+
+	ordered, _, _ := orderRequestHeader(header, c.order)
+	if _, err := writeAll(c.Conn, ordered); err != nil {
+		return originalLength, err
+	}
+	if len(trailing) > 0 {
+		if _, err := writeAll(c.Conn, trailing); err != nil {
+			return originalLength, err
+		}
+	}
+	return originalLength, nil
 }
 
 type orderedRequestConn struct {

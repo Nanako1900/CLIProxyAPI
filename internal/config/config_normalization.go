@@ -47,6 +47,38 @@ func (cfg *Config) NormalizeClaudeConfig() {
 	}
 }
 
+// sanitizeHeaderDefaultsExtraMap trims keys/values and deduplicates header
+// names case-insensitively in deterministic sorted order.
+func sanitizeHeaderDefaultsExtraMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(in))
+	for k := range in {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	cleaned := make(map[string]string, len(in))
+	seen := make(map[string]string, len(in))
+	for _, rawKey := range keys {
+		k := strings.TrimSpace(rawKey)
+		v := strings.TrimSpace(in[rawKey])
+		if k == "" || v == "" {
+			continue
+		}
+		lower := strings.ToLower(k)
+		if prevKey, exists := seen[lower]; exists {
+			delete(cleaned, prevKey)
+		}
+		seen[lower] = k
+		cleaned[k] = v
+	}
+	if len(cleaned) == 0 {
+		return nil
+	}
+	return cleaned
+}
+
 // SanitizeCodexHeaderDefaults trims surrounding whitespace from configured
 // Codex UALab fingerprint values and deduplicates HeaderOrder while
 // preserving exact wire casing and order.
@@ -59,20 +91,7 @@ func (cfg *Config) SanitizeCodexHeaderDefaults() {
 	cfg.CodexHeaderDefaults.BetaFeatures = strings.TrimSpace(cfg.CodexHeaderDefaults.BetaFeatures)
 	cfg.CodexHeaderDefaults.AcceptEncoding = strings.TrimSpace(cfg.CodexHeaderDefaults.AcceptEncoding)
 	if len(cfg.CodexHeaderDefaults.ExtraHeaders) > 0 {
-		cleaned := make(map[string]string, len(cfg.CodexHeaderDefaults.ExtraHeaders))
-		for k, v := range cfg.CodexHeaderDefaults.ExtraHeaders {
-			k = strings.TrimSpace(k)
-			v = strings.TrimSpace(v)
-			if k == "" || v == "" {
-				continue
-			}
-			cleaned[k] = v
-		}
-		if len(cleaned) == 0 {
-			cfg.CodexHeaderDefaults.ExtraHeaders = nil
-		} else {
-			cfg.CodexHeaderDefaults.ExtraHeaders = cleaned
-		}
+		cfg.CodexHeaderDefaults.ExtraHeaders = sanitizeHeaderDefaultsExtraMap(cfg.CodexHeaderDefaults.ExtraHeaders)
 	}
 	if len(cfg.CodexHeaderDefaults.HeaderOrder) > 0 {
 		out := make([]string, 0, len(cfg.CodexHeaderDefaults.HeaderOrder))
@@ -137,20 +156,7 @@ func (cfg *Config) SanitizeGeminiHeaderDefaults() {
 	cfg.GeminiHeaderDefaults.APIClient = strings.TrimSpace(cfg.GeminiHeaderDefaults.APIClient)
 	cfg.GeminiHeaderDefaults.AcceptEncoding = strings.TrimSpace(cfg.GeminiHeaderDefaults.AcceptEncoding)
 	if len(cfg.GeminiHeaderDefaults.ExtraHeaders) > 0 {
-		cleaned := make(map[string]string, len(cfg.GeminiHeaderDefaults.ExtraHeaders))
-		for k, v := range cfg.GeminiHeaderDefaults.ExtraHeaders {
-			k = strings.TrimSpace(k)
-			v = strings.TrimSpace(v)
-			if k == "" || v == "" {
-				continue
-			}
-			cleaned[k] = v
-		}
-		if len(cleaned) == 0 {
-			cfg.GeminiHeaderDefaults.ExtraHeaders = nil
-		} else {
-			cfg.GeminiHeaderDefaults.ExtraHeaders = cleaned
-		}
+		cfg.GeminiHeaderDefaults.ExtraHeaders = sanitizeHeaderDefaultsExtraMap(cfg.GeminiHeaderDefaults.ExtraHeaders)
 	}
 	if len(cfg.GeminiHeaderDefaults.HeaderOrder) > 0 {
 		out := make([]string, 0, len(cfg.GeminiHeaderDefaults.HeaderOrder))

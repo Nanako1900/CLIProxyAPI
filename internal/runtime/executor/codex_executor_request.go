@@ -124,13 +124,17 @@ func (e *CodexExecutor) PrepareRequest(req *http.Request, auth *cliproxyauth.Aut
 	if req == nil {
 		return nil
 	}
+	useSIWC := codexUseSIWCForRequest(req.Context(), auth, req.Header)
 	apiKey, _ := codexCredsForRequest(req.Context(), auth, req.Header)
-	if codexUseSIWCForRequest(req.Context(), auth, req.Header) && req.URL != nil && req.URL.Scheme == "https" &&
-		req.URL.Host == "chatgpt.com" && req.URL.Path == "/backend-api/codex/alpha/search" {
-		// ChatGPT Alpha Search requires the original OAuth partition, not SIWC.
+	isChatGPTPartition := req.URL != nil && req.URL.Scheme == "https" &&
+		req.URL.Host == "chatgpt.com" &&
+		(req.URL.Path == "/backend-api/codex/alpha/search" || strings.HasPrefix(req.URL.Path, "/backend-api/codex/realtime/"))
+	if useSIWC && isChatGPTPartition {
+		// ChatGPT-backend endpoints (Alpha Search, Realtime Calls) require the original OAuth partition, not SIWC.
+		useSIWC = false
 		apiKey, _ = auth.Metadata["access_token"].(string)
 		if strings.TrimSpace(apiKey) == "" {
-			return statusErr{code: http.StatusUnauthorized, msg: "codex executor: original OAuth access_token is required for ChatGPT Alpha Search"}
+			return statusErr{code: http.StatusUnauthorized, msg: "codex executor: original OAuth access_token is required for ChatGPT backend endpoint"}
 		}
 	} else if errSIWC := ensureCodexSIWCCredentialsForRequest(req.Context(), auth, apiKey, req.Header); errSIWC != nil {
 		return errSIWC
@@ -140,8 +144,19 @@ func (e *CodexExecutor) PrepareRequest(req *http.Request, auth *cliproxyauth.Aut
 	} else {
 		req.Header.Del("Authorization")
 	}
-	util.ApplyCustomHeadersFromAttrs(req, filterCodexAttrs(auth))
-	helps.ApplyCodexUALabHeadersForAuth(req.Header, e.cfg, auth)
+	if useSIWC {
+		var attrs map[string]string
+		if auth != nil {
+			attrs = auth.Attributes
+		}
+		util.ApplyCustomHeadersFromAttrs(req, attrs)
+	} else {
+		util.ApplyCustomHeadersFromAttrs(req, filterCodexAttrs(auth))
+		helps.ApplyCodexUALabHeadersForAuth(req.Header, e.cfg, auth)
+	}
+	if _, hasUA := req.Header["User-Agent"]; !hasUA {
+		req.Header.Set("User-Agent", "")
+	}
 	alignCodexContentEncoding(req)
 	return nil
 }
@@ -159,7 +174,15 @@ func (e *CodexExecutor) HttpRequest(ctx context.Context, auth *cliproxyauth.Auth
 		return nil, err
 	}
 	httpClient := helps.NewCodexHTTPClient(ctx, e.cfg, auth, 0)
-	return httpClient.Do(httpReq)
+	resp, err := httpClient.Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	if errDecode := decodeCodexUpstreamResponse(resp); errDecode != nil {
+		_ = resp.Body.Close()
+		return nil, errDecode
+	}
+	return resp, nil
 }
 
 func (e *CodexExecutor) cacheHelper(ctx context.Context, from sdktranslator.Format, url string, req cliproxyexecutor.Request, rawJSON []byte, auth *cliproxyauth.Auth, headerSets ...http.Header) (*http.Request, []byte, error) {
@@ -209,11 +232,19 @@ func (e *CodexExecutor) cacheHelperDoc(ctx context.Context, from sdktranslator.F
 	if cache.ID == "" {
 		cache.ID = helps.ProviderSessionUUID("codex", req.Metadata)
 	}
+	useSIWC := codexUseSIWCForRequest(ctx, auth, headers)
+	shouldScopeCorrelation := !useSIWC || cliproxyexecutor.FailoverAttempt(ctx) > 0
+	if shouldScopeCorrelation && cache.ID != "" && auth != nil && strings.TrimSpace(auth.ID) != "" && !codexAuthUsesAPIKey(auth) {
+		cache.ID = helps.ScopeCodexUUIDForAuth(auth.ID, cache.ID)
+	}
 
 	if cache.ID != "" {
 		helps.SetStringIfDifferentDoc(doc, "prompt_cache_key", cache.ID)
 	}
 	helps.SanitizeCodexInputItemIDsDoc(doc)
+	if shouldScopeCorrelation {
+		helps.ScrubCodexCorrelationForAuth(ctx, nil, doc, auth, "")
+	}
 	helps.FinalizePayloadDoc(ctx, doc)
 	var rawJSON []byte
 	if doc != nil {
@@ -228,7 +259,7 @@ func (e *CodexExecutor) cacheHelperDoc(ctx context.Context, from sdktranslator.F
 		len(rawJSON) >= e.cfg.Codex.RequestCompressionMinBytes() {
 		parsedURL, errParse := neturl.Parse(url)
 		if errParse == nil && strings.EqualFold(parsedURL.Hostname(), "chatgpt.com") && strings.HasPrefix(parsedURL.Path, "/backend-api/codex/") {
-			encoder, errNewWriter := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
+			encoder, errNewWriter := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
 			if errNewWriter == nil {
 				compressed := encoder.EncodeAll(rawJSON, nil)
 				if errClose := encoder.Close(); errClose != nil {
@@ -403,9 +434,6 @@ func applyModelHeaderOverrides(headers http.Header, modelName string) {
 	for key, value := range overrides {
 		headers.Set(key, value)
 	}
-	if strings.Contains(headers.Get("User-Agent"), "Mac OS") && codexSessionHeaderValue(headers) == "" {
-		headers.Set("Session_id", uuid.NewString())
-	}
 }
 
 // applyCodexDirectImageHeaders sets Codex upstream headers for direct /images/* calls.
@@ -556,7 +584,6 @@ func applyCodexHeadersWithSIWC(r *http.Request, auth *cliproxyauth.Auth, useSIWC
 		} else {
 			r.Header.Set("Accept", "application/json")
 		}
-		r.Header.Set("Connection", "Keep-Alive")
 		var attrs map[string]string
 		if auth != nil {
 			attrs = auth.Attributes
@@ -582,7 +609,6 @@ func applyCodexHeadersWithSIWC(r *http.Request, auth *cliproxyauth.Auth, useSIWC
 	} else {
 		r.Header.Set("Accept", "application/json")
 	}
-	r.Header.Set("Connection", "Keep-Alive")
 
 	isAPIKey := codexAuthUsesAPIKey(auth)
 	if !isAPIKey {
@@ -595,6 +621,10 @@ func applyCodexHeadersWithSIWC(r *http.Request, auth *cliproxyauth.Auth, useSIWC
 	util.ApplyCustomHeadersFromAttrs(r, filterCodexAttrs(auth), ginHeaders)
 	helps.ApplyCodexUALabHeadersForAuth(r.Header, cfg, auth)
 	helps.ReconcileCodexTurnMetadataHeaders(r.Header, ginHeaders)
+	helps.ScrubCodexCorrelationForAuth(r.Context(), r.Header, nil, auth, "")
+	if _, hasUA := r.Header["User-Agent"]; !hasUA {
+		r.Header.Set("User-Agent", "")
+	}
 }
 
 const codexRoutingHintHeader = "X-Codex-Routing-Hint"
@@ -667,6 +697,39 @@ func isCodexCloakingDisabled(cfg *config.Config, auth *cliproxyauth.Auth) bool {
 		return true
 	}
 	return false
+}
+
+// isNativeCodexClientHeaders reports whether incoming headers carry native
+// Codex CLI turn-level fingerprint headers (X-Codex-Turn-Metadata or
+// X-Codex-Window-Id) emitted by real Codex CLI 0.171+ sessions, so CPA does
+// not inject synthetic hosted tools or empty instructions into native turns.
+func isNativeCodexClientHeaders(headers http.Header) bool {
+	if len(headers) == 0 {
+		return false
+	}
+	if strings.TrimSpace(helps.HeaderValueCaseInsensitive(headers, "X-Codex-Turn-Metadata")) != "" {
+		return true
+	}
+	if strings.TrimSpace(helps.HeaderValueCaseInsensitive(headers, "X-Codex-Window-Id")) != "" {
+		return true
+	}
+	return false
+}
+
+func skipCodexEmptyInstructions(reqPayload []byte, opts cliproxyexecutor.Options) bool {
+	if helps.IsNativeCodexRequest(reqPayload, opts) {
+		return true
+	}
+	if !isNativeCodexClientHeaders(opts.Headers) {
+		return false
+	}
+	for _, format := range []sdktranslator.Format{opts.SourceFormat, cliproxyexecutor.ResponseFormatOrSource(opts)} {
+		name := strings.TrimSpace(format.String())
+		if !strings.EqualFold(name, sdktranslator.FormatCodex.String()) && !strings.EqualFold(name, sdktranslator.FormatOpenAIResponse.String()) {
+			return false
+		}
+	}
+	return true
 }
 
 func normalizeCodexInstructions(body []byte, nativeRequest ...bool) []byte {
@@ -851,7 +914,7 @@ func appendImageGenerationToolDoc(doc *ojson.Doc) bool {
 }
 
 func ensureImageGenerationToolDoc(doc *ojson.Doc, baseModel string, auth *cliproxyauth.Auth, headers http.Header) bool {
-	if doc == nil || isCodexFreePlanAuth(auth) || codexToolsAlreadyContainImageGenDoc(doc) {
+	if doc == nil || isCodexFreePlanAuth(auth) || codexToolsAlreadyContainImageGenDoc(doc) || isNativeCodexClientHeaders(headers) {
 		return false
 	}
 	modelName := strings.TrimSpace(thinking.ParseSuffix(baseModel).ModelName)

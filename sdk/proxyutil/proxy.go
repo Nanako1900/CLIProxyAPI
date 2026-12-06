@@ -231,12 +231,13 @@ func BuildDialer(raw string) (proxy.Dialer, Mode, error) {
 	case ModeInherit:
 		return nil, setting.Mode, nil
 	case ModeDirect:
-		return proxy.Direct, setting.Mode, nil
+		return &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}, setting.Mode, nil
 	case ModeProxy:
+		baseDialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
 		if setting.URL.Scheme == "http" || setting.URL.Scheme == "https" {
-			return &httpConnectDialer{proxyURL: setting.URL, dialer: proxy.Direct}, setting.Mode, nil
+			return &httpConnectDialer{proxyURL: setting.URL, dialer: baseDialer}, setting.Mode, nil
 		}
-		dialer, errDialer := proxy.FromURL(setting.URL, proxy.Direct)
+		dialer, errDialer := proxy.FromURL(setting.URL, baseDialer)
 		if errDialer != nil {
 			return nil, setting.Mode, fmt.Errorf("create proxy dialer failed: %w", errDialer)
 		}
@@ -280,6 +281,15 @@ func (d *httpConnectDialer) DialContext(ctx context.Context, network, addr strin
 			<-cancelDone
 		}
 	}()
+
+	// Bound the CONNECT handshake (and optional HTTPS-proxy TLS handshake) so a
+	// stalled proxy cannot hang streaming clients with Client.Timeout == 0.
+	connectDeadline := time.Now().Add(30 * time.Second)
+	if ctxDeadline, okDeadline := ctx.Deadline(); okDeadline && ctxDeadline.Before(connectDeadline) {
+		connectDeadline = ctxDeadline
+	}
+	_ = proxyConn.SetDeadline(connectDeadline)
+
 	if d.proxyURL.Scheme == "https" {
 		var tlsConfig *tls.Config
 		if d.tlsConfig != nil {
@@ -308,6 +318,8 @@ func (d *httpConnectDialer) DialContext(ctx context.Context, network, addr strin
 		Host:   addr,
 		Header: make(http.Header),
 	}).WithContext(ctx)
+	// Suppress Go's default "User-Agent: Go-http-client/1.1" on CONNECT.
+	req.Header.Set("User-Agent", "")
 	if d.proxyURL.User != nil {
 		req.Header.Set("Proxy-Authorization", proxyAuthorization(d.proxyURL.User))
 	}
@@ -342,6 +354,8 @@ func (d *httpConnectDialer) DialContext(ctx context.Context, network, addr strin
 		}
 		return nil, errContext
 	}
+	// Clear the CONNECT handshake deadline before handing the tunnel to callers.
+	_ = proxyConn.SetDeadline(time.Time{})
 	if reader.Buffered() > 0 {
 		return &bufferedConn{Conn: conn, reader: reader}, nil
 	}

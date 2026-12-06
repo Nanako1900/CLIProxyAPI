@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
@@ -286,7 +287,9 @@ func (h *Handler) StartSIWCBind(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "SIWC binding target has invalid proxy_url"})
 		return
 	}
-	var service siwcOAuthService = codex.NewCodexAuthWithProxyURL(cfg, accountProxyURL)
+	codexSvc := codex.NewCodexAuthWithProxyURL(cfg, accountProxyURL)
+	codexSvc.SetUserAgent(helps.ResolveCodexUserAgentForAuth(cfg, target))
+	var service siwcOAuthService = codexSvc
 	if factory != nil {
 		service = factory(cfg, accountProxyURL)
 	}
