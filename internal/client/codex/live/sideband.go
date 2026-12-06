@@ -3,7 +3,6 @@ package live
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -15,6 +14,7 @@ import (
 	"github.com/MoeForge/moego/regexp"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	codexauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
@@ -22,9 +22,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
 	log "github.com/sirupsen/logrus"
-	xproxy "golang.org/x/net/proxy"
 )
 
 const (
@@ -704,14 +702,6 @@ func sanitizeCodexRealtimeWebsocketHeaders(headers http.Header, cfg *config.Conf
 	}
 }
 
-func failClosedSidebandDialer(dialer *websocket.Dialer, err error) *websocket.Dialer {
-	dialer.Proxy = nil
-	dialer.NetDialContext = func(_ context.Context, _, _ string) (net.Conn, error) {
-		return nil, err
-	}
-	return dialer
-}
-
 func newProxyAwareSidebandDialer(ctx context.Context, cfg *config.Config, selected *auth.Auth) *websocket.Dialer {
 	return newSidebandDialer(proxyURLForAuth(ctx, cfg, selected))
 }
@@ -730,51 +720,10 @@ func proxyURLForAuth(ctx context.Context, cfg *config.Config, selected *auth.Aut
 }
 
 func newSidebandDialer(proxyURL string) *websocket.Dialer {
-	dialer := &websocket.Dialer{Proxy: http.ProxyFromEnvironment}
-	if strings.TrimSpace(proxyURL) == "" {
-		return dialer
+	tcpDial, tlsDial := codexauth.NewCodexWebsocketDialFuncs(proxyURL, nil)
+	return &websocket.Dialer{
+		Proxy:             nil,
+		NetDialContext:    tcpDial,
+		NetDialTLSContext: tlsDial,
 	}
-
-	setting, errParse := proxyutil.Parse(proxyURL)
-	if errParse != nil {
-		log.Errorf("codex live sideband: %v", errParse)
-		return failClosedSidebandDialer(dialer, fmt.Errorf("codex live sideband: invalid proxy %q: %w", proxyutil.Redact(proxyURL), errParse))
-	}
-	switch setting.Mode {
-	case proxyutil.ModeDirect:
-		dialer.Proxy = nil
-		return dialer
-	case proxyutil.ModeProxy:
-	default:
-		return dialer
-	}
-
-	switch setting.URL.Scheme {
-	case "socks5", "socks5h":
-		var proxyAuth *xproxy.Auth
-		if setting.URL.User != nil {
-			username := setting.URL.User.Username()
-			password, _ := setting.URL.User.Password()
-			proxyAuth = &xproxy.Auth{User: username, Password: password}
-		}
-		socksDialer, errSOCKS5 := xproxy.SOCKS5("tcp", setting.URL.Host, proxyAuth, xproxy.Direct)
-		if errSOCKS5 != nil {
-			log.Errorf("codex live sideband: create SOCKS5 dialer failed: %v", errSOCKS5)
-			return failClosedSidebandDialer(dialer, fmt.Errorf("codex live sideband: create SOCKS5 dialer for %q failed: %w", proxyutil.Redact(proxyURL), errSOCKS5))
-		}
-		dialer.Proxy = nil
-		if contextDialer, ok := socksDialer.(xproxy.ContextDialer); ok {
-			dialer.NetDialContext = contextDialer.DialContext
-		} else {
-			dialer.NetDialContext = func(_ context.Context, network, address string) (net.Conn, error) {
-				return socksDialer.Dial(network, address)
-			}
-		}
-	case "http", "https":
-		dialer.Proxy = http.ProxyURL(setting.URL)
-	default:
-		log.Errorf("codex live sideband: unsupported proxy scheme: %s", setting.URL.Scheme)
-		return failClosedSidebandDialer(dialer, fmt.Errorf("codex live sideband: unsupported proxy scheme: %s", setting.URL.Scheme))
-	}
-	return dialer
 }

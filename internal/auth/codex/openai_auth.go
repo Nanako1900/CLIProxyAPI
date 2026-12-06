@@ -78,9 +78,11 @@ func NewCodexAuthWithProxyURL(cfg *config.Config, proxyURL string) *CodexAuth {
 		if errBuild != nil {
 			log.Errorf("codex oauth: invalid proxy %q: %v", proxyutil.Redact(effectiveProxyURL), errBuild)
 			httpClient.Transport = failingRoundTripper{err: fmt.Errorf("codex oauth: invalid proxy %q: %w", proxyutil.Redact(effectiveProxyURL), errBuild)}
-		} else if transport != nil {
-			httpClient.Transport = transport
+		} else {
+			httpClient.Transport = configureCodexOAuthTransport(transport)
 		}
+	} else {
+		httpClient.Transport = configureCodexOAuthTransport(nil)
 	}
 	var journal RefreshJournal
 	if cfg != nil && strings.TrimSpace(cfg.AuthDir) != "" {

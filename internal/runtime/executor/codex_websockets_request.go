@@ -182,6 +182,7 @@ func applyCodexWebsocketHeaders(ctx context.Context, headers http.Header, auth *
 	req := (&http.Request{Header: headers}).WithContext(ctx)
 	util.ApplyCustomHeadersFromAttrs(req, filterCodexAttrs(auth), ginHeaders)
 	helps.ApplyCodexUALabWebsocketHeadersForAuth(headers, cfg, auth)
+	helps.ReconcileCodexTurnMetadataHeaders(headers, ginHeaders)
 
 	return headers
 }

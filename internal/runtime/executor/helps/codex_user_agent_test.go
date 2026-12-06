@@ -15,11 +15,13 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"golang.org/x/net/http2"
 )
 
 func TestApplyCodexUALabHeadersAndWireOrder(t *testing.T) {
@@ -442,5 +444,293 @@ func TestCodexPerAccountUALabOverridePreservesGlobalAccounts(t *testing.T) {
 	}
 	if got := ResolveCodexUserAgentForAuth(cfg, newAuth); got != newAccountUA {
 		t.Fatalf("ResolveCodexUserAgentForAuth(new) = %q, want %q", got, newAccountUA)
+	}
+}
+
+func TestCodexProtectedExtraHeadersAreFiltered(t *testing.T) {
+	t.Parallel()
+
+	cfg := &config.Config{
+		CodexHeaderDefaults: config.CodexHeaderDefaults{
+			UserAgent:  "codex-tui/0.174.0 (Mac OS 27.3.0; arm64)",
+			Originator: "codex-tui",
+			ExtraHeaders: map[string]string{
+				"x-codex-exclude":               "tools,instructions",
+				"x-codex-exclude-stream-fields": "sequence_number,reasoning.added.encrypted_content",
+				"x-codex-turn-state":            "stale-state",
+				"x-codex-routing-hint":          "model=wrong",
+				"chatgpt-account-id":            "leaked-account",
+				"x-custom-safe":                 "ok",
+			},
+		},
+	}
+
+	httpHeaders := http.Header{}
+	ApplyCodexUALabHeaders(httpHeaders, cfg)
+	wsHeaders := http.Header{}
+	ApplyCodexUALabWebsocketHeaders(wsHeaders, cfg)
+
+	for _, blocked := range []string{
+		"X-Codex-Exclude",
+		"X-Codex-Exclude-Stream-Fields",
+		"X-Codex-Turn-State",
+		"X-Codex-Routing-Hint",
+		"Chatgpt-Account-Id",
+	} {
+		if got := httpHeaders.Get(blocked); got != "" {
+			t.Fatalf("HTTP headers unexpectedly received blocked ExtraHeader %s=%q", blocked, got)
+		}
+		if got := wsHeaders.Get(blocked); got != "" {
+			t.Fatalf("WS headers unexpectedly received blocked ExtraHeader %s=%q", blocked, got)
+		}
+	}
+	if got := httpHeaders.Get("X-Custom-Safe"); got != "ok" {
+		t.Fatalf("safe ExtraHeader missing from HTTP headers: got %q", got)
+	}
+	if got := wsHeaders.Get("X-Custom-Safe"); got != "ok" {
+		t.Fatalf("safe ExtraHeader missing from WS headers: got %q", got)
+	}
+}
+
+func TestNormalizeCodexWireHeaderOrderPlacesOAuthHeadersBeforeHost(t *testing.T) {
+	t.Parallel()
+
+	baseOrder := []string{"originator", "user-agent", "accept-encoding", "host", "content-length"}
+	rawCh := make(chan string, 1)
+	dialer := &codexPipeDialer{
+		onServerConn: func(srv net.Conn) {
+			defer func() { _ = srv.Close() }()
+			br := bufio.NewReader(srv)
+			var raw bytes.Buffer
+			for {
+				line, errLine := br.ReadString('\n')
+				if errLine != nil {
+					break
+				}
+				raw.WriteString(line)
+				if line == "\r\n" {
+					break
+				}
+			}
+			_, _ = io.CopyN(io.Discard, br, 2)
+			rawCh <- raw.String()
+			_, _ = srv.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"))
+		},
+	}
+
+	tr := newCodexOrderedTransportForDialer(dialer, baseOrder, nil)
+	if tr.MaxIdleConnsPerHost != -1 {
+		t.Fatalf("MaxIdleConnsPerHost = %d, want -1", tr.MaxIdleConnsPerHost)
+	}
+	req, err := http.NewRequest(http.MethodPost, "http://api.example.invalid/v1/responses", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Originator", "codex-tui")
+	req.Header.Set("User-Agent", "codex-tui/0.174.0")
+	req.Header.Set("Accept-Encoding", "zstd,gzip")
+	req.Header.Set("Chatgpt-Account-Id", "acc-123")
+	req.Header.Set("X-Codex-Routing-Hint", "model=gpt-5.4")
+	req.Header.Set("Content-Encoding", "zstd")
+
+	resp, err := (&http.Client{Transport: tr}).Do(req)
+	if err != nil {
+		t.Fatalf("Do error: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	rawHeaders := <-rawCh
+	lines := strings.Split(strings.TrimSuffix(rawHeaders, "\r\n\r\n"), "\r\n")
+	var names []string
+	for _, line := range lines[1:] {
+		name, _, _ := strings.Cut(line, ":")
+		names = append(names, name)
+	}
+	indexOf := func(target string) int {
+		for i, n := range names {
+			if n == target {
+				return i
+			}
+		}
+		return -1
+	}
+	hostIdx := indexOf("host")
+	clIdx := indexOf("content-length")
+	if hostIdx < 0 || clIdx < 0 {
+		t.Fatalf("missing host/content-length in %v", names)
+	}
+	for _, wantLower := range []string{"chatgpt-account-id", "x-codex-routing-hint", "content-encoding"} {
+		idx := indexOf(wantLower)
+		if idx < 0 {
+			t.Fatalf("expected lowercase header %q in %v", wantLower, names)
+		}
+		if idx >= hostIdx || idx >= clIdx {
+			t.Fatalf("header %q (idx=%d) must appear before host (%d) and content-length (%d): %v", wantLower, idx, hostIdx, clIdx, names)
+		}
+	}
+}
+
+func TestReconcileCodexTurnMetadataHeaders(t *testing.T) {
+	t.Parallel()
+
+	// 1a. Desktop client rewritten to codex-tui with desktop metadata -> strip both metadata & attestation.
+	h1 := http.Header{
+		"Originator":            {"codex-tui"},
+		"User-Agent":            {"codex-tui/0.174.0"},
+		"X-Codex-Turn-Metadata": {`{"turn_id":"t1","client_type":"desktop_app"}`},
+		"X-Oai-Attestation":     {"att-1"},
+	}
+	clientDesktop := http.Header{
+		"Originator": {"Codex Desktop"},
+		"User-Agent": {"Codex Desktop/1.0"},
+	}
+	ReconcileCodexTurnMetadataHeaders(h1, clientDesktop)
+	if h1.Get("X-Codex-Turn-Metadata") != "" || h1.Get("X-Oai-Attestation") != "" {
+		t.Fatalf("expected mismatched Desktop metadata/attestation to be stripped, got %+v", h1)
+	}
+
+	// 1b. Desktop client rewritten to codex-tui with generic turn_id metadata -> strip attestation, preserve turn_id.
+	h1b := http.Header{
+		"Originator":            {"codex-tui"},
+		"User-Agent":            {"codex-tui/0.174.0"},
+		"X-Codex-Turn-Metadata": {`{"turn_id":"t1"}`},
+		"X-Oai-Attestation":     {"att-1"},
+	}
+	ReconcileCodexTurnMetadataHeaders(h1b, clientDesktop)
+	if h1b.Get("X-Oai-Attestation") != "" {
+		t.Fatalf("expected cross-family attestation to be stripped, got %+v", h1b)
+	}
+	if h1b.Get("X-Codex-Turn-Metadata") != `{"turn_id":"t1"}` {
+		t.Fatalf("expected generic turn_id metadata preserved, got %q", h1b.Get("X-Codex-Turn-Metadata"))
+	}
+
+	// 2. codex-tui client rewritten to codex_exec -> strip mismatched turn metadata.
+	h2 := http.Header{
+		"Originator":            {"codex_exec"},
+		"User-Agent":            {"codex_exec/0.172.0"},
+		"X-Codex-Turn-Metadata": {`{"turn_id":"t2"}`},
+	}
+	clientTUI := http.Header{
+		"Originator": {"codex-tui"},
+		"User-Agent": {"codex-tui/0.174.0"},
+	}
+	ReconcileCodexTurnMetadataHeaders(h2, clientTUI)
+	if h2.Get("X-Codex-Turn-Metadata") != "" {
+		t.Fatalf("expected codex-tui->codex_exec turn metadata to be stripped, got %+v", h2)
+	}
+
+	// 3. Matching codex-tui -> codex-tui preserves turn metadata.
+	h3 := http.Header{
+		"Originator":            {"codex-tui"},
+		"User-Agent":            {"codex-tui/0.174.0"},
+		"X-Codex-Turn-Metadata": {`{"turn_id":"t3","sandbox":"workspace-write"}`},
+	}
+	ReconcileCodexTurnMetadataHeaders(h3, clientTUI)
+	if h3.Get("X-Codex-Turn-Metadata") == "" {
+		t.Fatal("expected matching codex-tui turn metadata to be preserved")
+	}
+
+	// 4. Desktop payload marker inside metadata with nil clientHeaders -> stripped for codex-tui.
+	h4 := http.Header{
+		"Originator":            {"codex-tui"},
+		"X-Codex-Turn-Metadata": {`{"client_type":"desktop_app"}`},
+	}
+	ReconcileCodexTurnMetadataHeaders(h4, nil)
+	if h4.Get("X-Codex-Turn-Metadata") != "" {
+		t.Fatalf("expected desktop_app metadata marker to be stripped for codex-tui, got %+v", h4)
+	}
+}
+
+func TestCodexRustlsRoundTripperNegotiatesH2AndIsolatesConnections(t *testing.T) {
+	t.Parallel()
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "chatgpt.com"},
+		DNSNames:              []string{"chatgpt.com"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("create cert: %v", err)
+	}
+	parsedCert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("parse cert: %v", err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(parsedCert)
+	serverCert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
+
+	var dialCount atomic.Int32
+	alpnCh := make(chan []string, 2)
+	protoCh := make(chan string, 2)
+	h2Server := &http2.Server{}
+
+	dialer := &codexPipeDialer{
+		onServerConn: func(raw net.Conn) {
+			dialCount.Add(1)
+			defer func() { _ = raw.Close() }()
+			srv := tls.Server(raw, &tls.Config{
+				Certificates: []tls.Certificate{serverCert},
+				NextProtos:   []string{"h2", "http/1.1"},
+				GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+					alpnCh <- append([]string(nil), hello.SupportedProtos...)
+					return nil, nil
+				},
+			})
+			if errHS := srv.Handshake(); errHS != nil {
+				return
+			}
+			h2Server.ServeConn(srv, &http2.ServeConnOpts{
+				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					protoCh <- r.Proto
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"ok":true}`))
+				}),
+			})
+		},
+	}
+
+	rt := &codexRustlsRoundTripper{
+		dialer: dialer,
+		roots:  roots,
+	}
+	client := &http.Client{Transport: rt}
+
+	for i, acct := range []string{"acct-A", "acct-B"} {
+		req, errReq := http.NewRequest(http.MethodPost, "https://chatgpt.com/backend-api/codex/responses", strings.NewReader(`{}`))
+		if errReq != nil {
+			t.Fatalf("req %d: %v", i, errReq)
+		}
+		req.Header.Set("Chatgpt-Account-Id", acct)
+		resp, errDo := client.Do(req)
+		if errDo != nil {
+			t.Fatalf("req %d (%s) Do failed: %v", i, acct, errDo)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+
+		gotALPN := <-alpnCh
+		if strings.Join(gotALPN, ",") != "h2,http/1.1" {
+			t.Fatalf("req %d ALPN = %v, want [h2 http/1.1]", i, gotALPN)
+		}
+		gotProto := <-protoCh
+		if gotProto != "HTTP/2.0" {
+			t.Fatalf("req %d proto = %q, want HTTP/2.0", i, gotProto)
+		}
+	}
+
+	if got := dialCount.Load(); got != 2 {
+		t.Fatalf("dial count = %d, want 2 isolated connections (no cross-account keep-alive reuse)", got)
 	}
 }
