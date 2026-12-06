@@ -1,0 +1,774 @@
+diff --git a/src/features/authFiles/AuthFilesPage.tsx b/src/features/authFiles/AuthFilesPage.tsx
+index 6cb718c..5a5b52e 100644
+--- a/src/features/authFiles/AuthFilesPage.tsx
++++ b/src/features/authFiles/AuthFilesPage.tsx
+@@ -62,6 +62,7 @@ import styles from './AuthFilesPage.module.scss';
+ const DEFAULT_REGULAR_PAGE_SIZE = 9;
+ const DEFAULT_COMPACT_PAGE_SIZE = 12;
+ const SKELETON_CARD_COUNT = 6;
++const AUTO_REFRESH_INTERVAL_MS = 2_000;
+ /** 首屏卡片级联入场总预算，与 useRevealGroup 同一 360ms 语汇。 */
+ const CARD_ENTRANCE_BUDGET_MS = 360;
+ 
+@@ -100,6 +101,10 @@ export function AuthFilesPage() {
+   const [pageSizeInput, setPageSizeInput] = useState('9');
+   const [viewMode, setViewMode] = useState<'diagram' | 'list'>('list');
+   const [sortMode, setSortMode] = useState<AuthFilesSortMode>('default');
++  const [autoRefresh, setAutoRefresh] = useState(true);
++  const [pageVisible, setPageVisible] = useState(
++    () => typeof document === 'undefined' || document.visibilityState !== 'hidden'
++  );
+   const [uiStateHydrated, setUiStateHydrated] = useState(false);
+   const [errorModalFile, setErrorModalFile] = useState<AuthFileItem | null>(null);
+ 
+@@ -258,6 +263,9 @@ export function AuthFilesPage() {
+       if (isAuthFilesSortMode(persisted.sortMode)) {
+         setSortMode(persisted.sortMode);
+       }
++      if (typeof persisted.autoRefresh === 'boolean') {
++        setAutoRefresh(persisted.autoRefresh);
++      }
+     }
+ 
+     setUiStateHydrated(true);
+@@ -278,9 +286,11 @@ export function AuthFilesPage() {
+       regularPageSize: pageSizeByMode.regular,
+       compactPageSize: pageSizeByMode.compact,
+       sortMode,
++      autoRefresh,
+     });
+     writePersistedAuthFilesCompactMode(compactMode);
+   }, [
++    autoRefresh,
+     compactMode,
+     disabledOnly,
+     filter,
+@@ -382,12 +392,42 @@ export function AuthFilesPage() {
+     loadModelAlias();
+   }, [isCurrentLayer, loadFiles, loadExcluded, loadModelAlias]);
+ 
+-  useInterval(
+-    () => {
+-      void loadFiles({ background: true }).catch(() => {});
+-    },
+-    isCurrentLayer ? 240_000 : null
+-  );
++  const isAuthFilesMutating =
++    uploading ||
++    deleting !== null ||
++    deletingAll ||
++    refreshingAllCredentials ||
++    batchStatusUpdating ||
++    Object.keys(statusUpdating).length > 0 ||
++    Object.keys(manualRefreshing).length > 0 ||
++    Object.keys(cooldownResetting).length > 0;
++
++  useEffect(() => {
++    if (typeof document === 'undefined') return;
++    const handleVisibilityChange = () => {
++      const visible = document.visibilityState !== 'hidden';
++      setPageVisible(visible);
++      if (visible && autoRefresh && isCurrentLayer && connectionStatus === 'connected') {
++        void loadFiles({ background: true, silent: true }).catch(() => {});
++      }
++    };
++    document.addEventListener('visibilitychange', handleVisibilityChange);
++    return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
++  }, [autoRefresh, connectionStatus, isCurrentLayer, loadFiles]);
++
++  const autoRefreshDelay =
++    autoRefresh &&
++    isCurrentLayer &&
++    pageVisible &&
++    connectionStatus === 'connected' &&
++    !loading &&
++    !isAuthFilesMutating
++      ? AUTO_REFRESH_INTERVAL_MS
++      : null;
++
++  useInterval(() => {
++    void loadFiles({ background: true, silent: true }).catch(() => {});
++  }, autoRefreshDelay);
+ 
+   /* ---------- 过滤 / 排序 / 分页 memos ---------- */
+ 
+@@ -602,6 +642,8 @@ export function AuthFilesPage() {
+         refreshingCredentials={refreshingAllCredentials}
+         credentialRefreshDisabled={Object.keys(manualRefreshing).length > 0}
+         onRefreshCredentials={handleRefreshAllCredentials}
++        autoRefresh={autoRefresh}
++        onToggleAutoRefresh={() => setAutoRefresh((prev) => !prev)}
+       />
+       <AuthFileRefreshResults results={refreshResults} onClose={closeRefreshResults} />
+       <input
+diff --git a/src/features/authFiles/components/AuthFileCard.module.scss b/src/features/authFiles/components/AuthFileCard.module.scss
+index 6fb84ad..d780ea3 100644
+--- a/src/features/authFiles/components/AuthFileCard.module.scss
++++ b/src/features/authFiles/components/AuthFileCard.module.scss
+@@ -439,6 +439,104 @@
+   color: var(--text-tertiary);
+ }
+ 
++/* ---------- Live RPM row ---------- */
++
++.rpmRow {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 8px;
++  padding: 5px 8px;
++  border-radius: 6px;
++  border: 1px solid color-mix(in srgb, var(--border-color) 72%, transparent);
++  background: color-mix(in srgb, var(--bg-secondary, var(--bg-primary)) 65%, transparent);
++  font-family: $font-mono;
++  font-variant-numeric: tabular-nums;
++  --rpm-accent: var(--text-tertiary);
++}
++
++.rpmIdle {
++  --rpm-accent: var(--text-tertiary);
++}
++
++.rpmOk {
++  --rpm-accent: var(--viz-success, #16a34a);
++}
++
++.rpmWarn {
++  --rpm-accent: var(--warning-color, #d97706);
++  border-color: color-mix(in srgb, var(--warning-color, #d97706) 42%, var(--border-color));
++}
++
++.rpmFull {
++  --rpm-accent: var(--viz-failure, #dc2626);
++  border-color: color-mix(in srgb, var(--viz-failure, #dc2626) 48%, var(--border-color));
++  background: color-mix(in srgb, var(--viz-failure, #dc2626) 8%, var(--bg-secondary, var(--bg-primary)));
++}
++
++.rpmMeta {
++  display: inline-flex;
++  align-items: center;
++  gap: 6px;
++  min-width: 0;
++}
++
++.rpmLabel {
++  font-size: 10px;
++  font-weight: 700;
++  letter-spacing: 0.08em;
++  text-transform: uppercase;
++  color: var(--text-tertiary);
++  white-space: nowrap;
++}
++
++.rpmInFlight {
++  font-size: 10px;
++  font-weight: 600;
++  padding: 1px 5px;
++  border-radius: $radius-full;
++  color: var(--primary-active, var(--primary-color));
++  background: color-mix(in srgb, var(--primary-color) 14%, transparent);
++  white-space: nowrap;
++}
++
++.rpmReset {
++  font-size: 10px;
++  font-weight: 600;
++  color: var(--viz-failure, #dc2626);
++  white-space: nowrap;
++}
++
++.rpmValues {
++  display: inline-flex;
++  align-items: center;
++  gap: 7px;
++  flex-shrink: 0;
++}
++
++.rpmTrack {
++  width: 42px;
++  height: 4px;
++  border-radius: $radius-full;
++  background: color-mix(in srgb, var(--border-color) 85%, transparent);
++  overflow: hidden;
++}
++
++.rpmFill {
++  display: block;
++  height: 100%;
++  border-radius: inherit;
++  background: var(--rpm-accent);
++  transition: width 220ms ease-out;
++}
++
++.rpmCount {
++  font-size: 12px;
++  font-weight: 700;
++  color: var(--rpm-accent);
++  white-space: nowrap;
++}
++
+ /* ---------- 元数据行：size · modified · priority · WRR weight ---------- */
+ 
+ .metaRow {
+diff --git a/src/features/authFiles/components/AuthFileCard.tsx b/src/features/authFiles/components/AuthFileCard.tsx
+index 10c0521..67d7695 100644
+--- a/src/features/authFiles/components/AuthFileCard.tsx
++++ b/src/features/authFiles/components/AuthFileCard.tsx
+@@ -36,6 +36,11 @@ import {
+   formatShortIsoDate,
+   parseCostAmount,
+ } from '@/services/api/authFileSpending';
++import {
++  computeAuthFileRpmPercent,
++  resolveAuthFileRpmTone,
++  shouldShowAuthFileRpm,
++} from '@/services/api/authFileRpm';
+ import { deriveAuthFileIdentity } from '@/features/authFiles/identity';
+ import { resolveAuthFileQuotaType } from '@/features/authFiles/logic';
+ import type { AuthFileStatusBarData } from '@/features/authFiles/hooks/useAuthFilesStatusBarCache';
+@@ -148,6 +153,33 @@ export function AuthFileCard(props: AuthFileCardProps) {
+         since: spendingAddedDate || '-',
+       })
+     : '';
++  const runtimeMetrics = file.runtimeMetrics;
++  const showRpmRow = shouldShowAuthFileRpm(providerKey, runtimeMetrics);
++  const rpmTone = runtimeMetrics ? resolveAuthFileRpmTone(runtimeMetrics) : 'idle';
++  const rpmPercent = runtimeMetrics ? computeAuthFileRpmPercent(runtimeMetrics) : 0;
++  const rpmToneClass =
++    rpmTone === 'full'
++      ? styles.rpmFull
++      : rpmTone === 'warn'
++        ? styles.rpmWarn
++        : rpmTone === 'ok'
++          ? styles.rpmOk
++          : styles.rpmIdle;
++  const rpmTooltip = runtimeMetrics
++    ? runtimeMetrics.rpmLimit > 0
++      ? t('auth_files.rpm_tooltip_limited', {
++          used: runtimeMetrics.rpmUsed,
++          limit: runtimeMetrics.rpmLimit,
++          inFlight: runtimeMetrics.inFlight,
++          reset: runtimeMetrics.rpmResetSeconds
++            ? t('auth_files.rpm_reset_short', { seconds: runtimeMetrics.rpmResetSeconds })
++            : '-',
++        })
++      : t('auth_files.rpm_tooltip_observed', {
++          used: runtimeMetrics.rpmUsed,
++          inFlight: runtimeMetrics.inFlight,
++        })
++    : '';
+   // Lead with account identity and use the file name as secondary text.
+   const identity = deriveAuthFileIdentity(file);
+   const siwcExpires = file.siwcExpiresAt
+@@ -306,6 +338,43 @@ export function AuthFileCard(props: AuthFileCardProps) {
+         </div>
+       )}
+ 
++      {showRpmRow && runtimeMetrics && (
++        <div className={`${styles.rpmRow} ${rpmToneClass}`} title={rpmTooltip}>
++          <span className={styles.rpmMeta}>
++            <span className={styles.rpmLabel}>{t('auth_files.rpm_label')}</span>
++            {runtimeMetrics.inFlight > 0 && (
++              <span className={styles.rpmInFlight}>
++                {t('auth_files.rpm_in_flight', { count: runtimeMetrics.inFlight })}
++              </span>
++            )}
++            {runtimeMetrics.rpmLimit > 0 &&
++              runtimeMetrics.rpmUsed >= runtimeMetrics.rpmLimit &&
++              Boolean(runtimeMetrics.rpmResetSeconds && runtimeMetrics.rpmResetSeconds > 0) && (
++                <span className={styles.rpmReset}>
++                  {t('auth_files.rpm_reset_short', { seconds: runtimeMetrics.rpmResetSeconds })}
++                </span>
++              )}
++          </span>
++          <span className={styles.rpmValues}>
++            {runtimeMetrics.rpmLimit > 0 && (
++              <span className={styles.rpmTrack} aria-hidden="true">
++                <span className={styles.rpmFill} style={{ width: `${rpmPercent}%` }} />
++              </span>
++            )}
++            <span className={styles.rpmCount}>
++              {runtimeMetrics.rpmLimit > 0
++                ? t('auth_files.rpm_value_limited', {
++                    used: runtimeMetrics.rpmUsed,
++                    limit: runtimeMetrics.rpmLimit,
++                  })
++                : t('auth_files.rpm_value_observed', {
++                    used: runtimeMetrics.rpmUsed,
++                  })}
++            </span>
++          </span>
++        </div>
++      )}
++
+       <div className={styles.metaRow}>
+         <span title={t('auth_files.file_size')}>{file.size ? formatFileSize(file.size) : '-'}</span>
+         <span className={styles.metaDivider} aria-hidden="true">
+diff --git a/src/features/authFiles/components/VaultHeader.module.scss b/src/features/authFiles/components/VaultHeader.module.scss
+index ac272ef..db47983 100644
+--- a/src/features/authFiles/components/VaultHeader.module.scss
++++ b/src/features/authFiles/components/VaultHeader.module.scss
+@@ -76,6 +76,7 @@
+ .actions {
+   display: flex;
+   align-items: center;
++  flex-wrap: wrap;
+   gap: 6px;
+   flex-shrink: 0;
+ }
+@@ -161,6 +162,86 @@
+   }
+ }
+ 
++.autoRefreshAction {
++  display: inline-flex;
++  align-items: center;
++  gap: 6px;
++  border: 1px solid color-mix(in srgb, var(--border-color) 85%, transparent);
++  cursor: pointer;
++  background: transparent;
++  color: var(--text-secondary);
++  border-radius: $radius-full;
++  padding: 8px 12px;
++  font-family: $font-mono;
++  font-size: 12px;
++  font-weight: 600;
++  font-variant-numeric: tabular-nums;
++  line-height: 1;
++  transition:
++    color var(--dur-hover, 200ms) var(--ease-out-strong, ease-out),
++    border-color var(--dur-hover, 200ms) var(--ease-out-strong, ease-out),
++    background-color var(--dur-hover, 200ms) var(--ease-out-strong, ease-out),
++    transform var(--dur-press, 160ms) var(--ease-out-strong, ease-out);
++
++  &:disabled {
++    cursor: not-allowed;
++    opacity: 0.55;
++  }
++
++  &:active:not(:disabled) {
++    transform: scale(0.97);
++  }
++
++  &:focus-visible {
++    outline: 2px solid var(--primary-color);
++    outline-offset: 2px;
++  }
++}
++
++.autoRefreshDot {
++  width: 7px;
++  height: 7px;
++  border-radius: 50%;
++  background: var(--text-quaternary);
++  flex-shrink: 0;
++}
++
++.autoRefreshActive {
++  color: var(--viz-success, #16a34a);
++  border-color: color-mix(in srgb, var(--viz-success, #16a34a) 45%, var(--border-color));
++  background: color-mix(in srgb, var(--viz-success, #16a34a) 10%, transparent);
++
++  .autoRefreshDot {
++    background: var(--viz-success, #16a34a);
++    animation: vault-live-pulse 2s ease-in-out infinite;
++  }
++}
++
++@media (hover: hover) and (pointer: fine) {
++  .autoRefreshAction:hover:not(:disabled) {
++    color: var(--text-primary);
++    border-color: var(--border-color);
++  }
++
++  .autoRefreshActive:hover:not(:disabled) {
++    color: var(--viz-success, #16a34a);
++    border-color: color-mix(in srgb, var(--viz-success, #16a34a) 68%, var(--border-color));
++  }
++}
++
++@keyframes vault-live-pulse {
++  0%,
++  100% {
++    opacity: 1;
++    transform: scale(1);
++  }
++
++  50% {
++    opacity: 0.4;
++    transform: scale(0.82);
++  }
++}
++
+ .spinning {
+   animation: vault-spin 0.8s linear infinite;
+ }
+@@ -184,16 +265,19 @@
+ 
+ @media (prefers-reduced-motion: reduce) {
+   .primaryAction,
+-  .ghostAction {
++  .ghostAction,
++  .autoRefreshAction {
+     transition: none;
+   }
+ 
+   .primaryAction:active:not(:disabled),
+-  .ghostAction:active:not(:disabled) {
++  .ghostAction:active:not(:disabled),
++  .autoRefreshAction:active:not(:disabled) {
+     transform: none;
+   }
+ 
+-  .spinning {
++  .spinning,
++  .autoRefreshActive .autoRefreshDot {
+     animation: none;
+   }
+ }
+diff --git a/src/features/authFiles/components/VaultHeader.tsx b/src/features/authFiles/components/VaultHeader.tsx
+index 928ee97..5275a4e 100644
+--- a/src/features/authFiles/components/VaultHeader.tsx
++++ b/src/features/authFiles/components/VaultHeader.tsx
+@@ -17,6 +17,8 @@ export type VaultHeaderProps = {
+   refreshingCredentials?: boolean;
+   credentialRefreshDisabled?: boolean;
+   onRefreshCredentials?: () => void;
++  autoRefresh?: boolean;
++  onToggleAutoRefresh?: () => void;
+ };
+ 
+ /**
+@@ -37,6 +39,8 @@ export function VaultHeader(props: VaultHeaderProps) {
+     refreshingCredentials = false,
+     credentialRefreshDisabled = false,
+     onRefreshCredentials,
++    autoRefresh = false,
++    onToggleAutoRefresh,
+   } = props;
+   const { t } = useTranslation();
+   const revealRef = useRevealGroup<HTMLElement>();
+@@ -83,6 +87,21 @@ export function VaultHeader(props: VaultHeaderProps) {
+             {t('auth_files.refresh_all_button')}
+           </button>
+         )}
++        {onToggleAutoRefresh && (
++          <button
++            type="button"
++            className={`${styles.autoRefreshAction} ${autoRefresh ? styles.autoRefreshActive : ''}`}
++            aria-pressed={autoRefresh}
++            onClick={onToggleAutoRefresh}
++            disabled={disableControls}
++            title={t(
++              autoRefresh ? 'auth_files.auto_refresh_on_hint' : 'auth_files.auto_refresh_off_hint'
++            )}
++          >
++            <span className={styles.autoRefreshDot} aria-hidden="true" />
++            {t('auth_files.auto_refresh_button')}
++          </button>
++        )}
+         <button
+           type="button"
+           className={styles.ghostAction}
+diff --git a/src/features/authFiles/hooks/useAuthFilesData.ts b/src/features/authFiles/hooks/useAuthFilesData.ts
+index 480be1b..b5c1ab0 100644
+--- a/src/features/authFiles/hooks/useAuthFilesData.ts
++++ b/src/features/authFiles/hooks/useAuthFilesData.ts
+@@ -31,6 +31,8 @@ type DeleteAllOptions = {
+ export type LoadFilesOptions = {
+   /** 后台刷新：不置 loading（网格保持内容），改用 refreshing 标志。 */
+   background?: boolean;
++  /** 静默轮询：不触发刷新按钮动画、不堆叠并发请求，且瞬时失败不打断当前列表。 */
++  silent?: boolean;
+ };
+ 
+ export type UseAuthFilesDataOptions = {
+@@ -105,6 +107,7 @@ export function useAuthFilesData(options?: UseAuthFilesDataOptions): UseAuthFile
+   const statusPendingRef = useRef({ revision: -1, keys: new Set<string>() });
+   /** 列表请求代号：变更操作会使在途响应过期，防止旧轮询复活已删/已改文件。 */
+   const loadRequestIdRef = useRef(0);
++  const loadInFlightCountRef = useRef(0);
+   const invalidateInFlightLoads = useCallback(() => {
+     loadRequestIdRef.current += 1;
+     setLoading(false);
+@@ -208,32 +211,42 @@ export function useAuthFilesData(options?: UseAuthFilesDataOptions): UseAuthFile
+   const loadFiles = useCallback(
+     async (options?: LoadFilesOptions) => {
+       const background = options?.background === true;
++      const silent = options?.silent === true;
++      if (silent && loadInFlightCountRef.current > 0) {
++        return;
++      }
+       const requestId = ++loadRequestIdRef.current;
+       const connectionRevision = apiClient.getConnectionRevision();
+       const isCurrentRequest = () =>
+         requestId === loadRequestIdRef.current &&
+         connectionRevision === apiClient.getConnectionRevision();
+ 
+-      if (background) {
+-        setRefreshing(true);
+-      } else {
+-        setLoading(true);
+-        setError('');
++      if (!silent) {
++        if (background) {
++          setRefreshing(true);
++        } else {
++          setLoading(true);
++          setError('');
++        }
+       }
+ 
++      loadInFlightCountRef.current += 1;
+       try {
+         const data = await authFilesApi.list();
+         if (!isCurrentRequest()) return; // 已被更新的请求/连接/变更取代
+         setFiles(data?.files || []);
+         setError('');
+       } catch (err: unknown) {
+-        if (!isCurrentRequest()) return;
++        if (!isCurrentRequest() || silent) return;
+         const errorMessage = err instanceof Error ? err.message : t('notification.refresh_failed');
+         setError(errorMessage);
+       } finally {
++        loadInFlightCountRef.current = Math.max(0, loadInFlightCountRef.current - 1);
+         if (isCurrentRequest()) {
+-          setLoading(false);
+-          setRefreshing(false);
++          if (!silent) {
++            setLoading(false);
++            setRefreshing(false);
++          }
+         }
+       }
+     },
+diff --git a/src/features/authFiles/uiState.ts b/src/features/authFiles/uiState.ts
+index 034b809..bcf87fe 100644
+--- a/src/features/authFiles/uiState.ts
++++ b/src/features/authFiles/uiState.ts
+@@ -21,6 +21,7 @@ export type AuthFilesUiState = {
+   regularPageSize?: number;
+   compactPageSize?: number;
+   sortMode?: AuthFilesSortMode;
++  autoRefresh?: boolean;
+ };
+ 
+ const AUTH_FILES_UI_STATE_KEY = 'authFilesPage.uiState';
+diff --git a/src/i18n/locales/en.json b/src/i18n/locales/en.json
+index dc2eecc..2d46e00 100644
+--- a/src/i18n/locales/en.json
++++ b/src/i18n/locales/en.json
+@@ -509,7 +509,17 @@
+     "spending_label": "Spent",
+     "spending_since": "since {{date}}",
+     "spending_tokens_short": "{{tokens}} tok",
+-    "spending_tooltip": "Lifetime spent: {{total}} (output {{output}})\nExecutions: {{executions}} · Since: {{since}}\nTokens: in {{inputTokens}} · out {{outputTokens}} · cache read {{cacheReadTokens}}"
++    "spending_tooltip": "Lifetime spent: {{total}} (output {{output}})\nExecutions: {{executions}} · Since: {{since}}\nTokens: in {{inputTokens}} · out {{outputTokens}} · cache read {{cacheReadTokens}}",
++    "rpm_label": "RPM",
++    "rpm_value_limited": "{{used}} / {{limit}}",
++    "rpm_value_observed": "{{used}}/min",
++    "rpm_in_flight": "{{count}} active",
++    "rpm_reset_short": "{{seconds}}s",
++    "rpm_tooltip_limited": "60s sliding-window RPM: {{used}} / {{limit}}\nIn-flight: {{inFlight}} · Next slot: {{reset}}",
++    "rpm_tooltip_observed": "60s sliding-window RPM: {{used}}/min (unlimited)\nIn-flight: {{inFlight}}",
++    "auto_refresh_button": "Auto 2s",
++    "auto_refresh_on_hint": "Auto-refreshing every 2s (click to pause)",
++    "auto_refresh_off_hint": "Auto-refresh paused (click to resume 2s polling)"
+   },
+   "antigravity_subscription": {
+     "plan_unknown": "Unknown",
+diff --git a/src/i18n/locales/ko.json b/src/i18n/locales/ko.json
+index 2875dd3..38e69d4 100644
+--- a/src/i18n/locales/ko.json
++++ b/src/i18n/locales/ko.json
+@@ -509,7 +509,17 @@
+     "spending_label": "누적 비용",
+     "spending_since": "{{date}}부터",
+     "spending_tokens_short": "{{tokens}} tok",
+-    "spending_tooltip": "누적 사용 비용: {{total}} (출력 {{output}})\n호출 수: {{executions}} · 추가일: {{since}}\n토큰: 입력 {{inputTokens}} · 출력 {{outputTokens}} · 캐시 읽기 {{cacheReadTokens}}"
++    "spending_tooltip": "누적 사용 비용: {{total}} (출력 {{output}})\n호출 수: {{executions}} · 추가일: {{since}}\n토큰: 입력 {{inputTokens}} · 출력 {{outputTokens}} · 캐시 읽기 {{cacheReadTokens}}",
++    "rpm_label": "RPM",
++    "rpm_value_limited": "{{used}} / {{limit}}",
++    "rpm_value_observed": "{{used}}/분",
++    "rpm_in_flight": "진행 {{count}}",
++    "rpm_reset_short": "{{seconds}}초",
++    "rpm_tooltip_limited": "60초 슬라이딩 윈도우 RPM: {{used}} / {{limit}}\n진행 중: {{inFlight}} · 다음 슬롯: {{reset}}",
++    "rpm_tooltip_observed": "60초 슬라이딩 윈도우 RPM: {{used}}/분 (무제한)\n진행 중: {{inFlight}}",
++    "auto_refresh_button": "자동 2초",
++    "auto_refresh_on_hint": "2초마다 자동 새로고침 중 (클릭하여 일시정지)",
++    "auto_refresh_off_hint": "자동 새로고침 꺼짐 (클릭하여 2초 새로고침 켜기)"
+   },
+   "antigravity_subscription": {
+     "plan_unknown": "알 수 없음",
+diff --git a/src/i18n/locales/ru.json b/src/i18n/locales/ru.json
+index 7cfdf74..94284c4 100644
+--- a/src/i18n/locales/ru.json
++++ b/src/i18n/locales/ru.json
+@@ -512,7 +512,17 @@
+     "spending_label": "Расход",
+     "spending_since": "с {{date}}",
+     "spending_tokens_short": "{{tokens}} ток",
+-    "spending_tooltip": "Всего потрачено: {{total}} (вывод {{output}})\nВызовов: {{executions}} · Добавлен: {{since}}\nТокены: вход {{inputTokens}} · выход {{outputTokens}} · чтение кэша {{cacheReadTokens}}"
++    "spending_tooltip": "Всего потрачено: {{total}} (вывод {{output}})\nВызовов: {{executions}} · Добавлен: {{since}}\nТокены: вход {{inputTokens}} · выход {{outputTokens}} · чтение кэша {{cacheReadTokens}}",
++    "rpm_label": "RPM",
++    "rpm_value_limited": "{{used}} / {{limit}}",
++    "rpm_value_observed": "{{used}}/мин",
++    "rpm_in_flight": "акт. {{count}}",
++    "rpm_reset_short": "{{seconds}}с",
++    "rpm_tooltip_limited": "RPM за 60с (скользящее окно): {{used}} / {{limit}}\nВ работе: {{inFlight}} · Сброс: {{reset}}",
++    "rpm_tooltip_observed": "RPM за 60с (скользящее окно): {{used}}/мин (без лимита)\nВ работе: {{inFlight}}",
++    "auto_refresh_button": "Авто 2с",
++    "auto_refresh_on_hint": "Автообновление каждые 2с (нажмите для паузы)",
++    "auto_refresh_off_hint": "Автообновление выключено (нажмите для обновления каждые 2с)"
+   },
+   "antigravity_subscription": {
+     "plan_unknown": "Неизвестно",
+diff --git a/src/i18n/locales/tr.json b/src/i18n/locales/tr.json
+index 73d396d..73ddf42 100644
+--- a/src/i18n/locales/tr.json
++++ b/src/i18n/locales/tr.json
+@@ -509,7 +509,17 @@
+     "spending_label": "Harcama",
+     "spending_since": "{{date}} tarihinden",
+     "spending_tokens_short": "{{tokens}} tok",
+-    "spending_tooltip": "Toplam harcama: {{total}} (çıktı {{output}})\nİstek: {{executions}} · Eklenme: {{since}}\nToken: giriş {{inputTokens}} · çıkış {{outputTokens}} · önbellek okuma {{cacheReadTokens}}"
++    "spending_tooltip": "Toplam harcama: {{total}} (çıktı {{output}})\nİstek: {{executions}} · Eklenme: {{since}}\nToken: giriş {{inputTokens}} · çıkış {{outputTokens}} · önbellek okuma {{cacheReadTokens}}",
++    "rpm_label": "RPM",
++    "rpm_value_limited": "{{used}} / {{limit}}",
++    "rpm_value_observed": "{{used}}/dk",
++    "rpm_in_flight": "{{count}} aktif",
++    "rpm_reset_short": "{{seconds}}sn",
++    "rpm_tooltip_limited": "60sn kayan pencere RPM: {{used}} / {{limit}}\nAktif: {{inFlight}} · Sonraki slot: {{reset}}",
++    "rpm_tooltip_observed": "60sn kayan pencere RPM: {{used}}/dk (sınırsız)\nAktif: {{inFlight}}",
++    "auto_refresh_button": "Oto 2sn",
++    "auto_refresh_on_hint": "Her 2 saniyede otomatik yenileniyor (duraklatmak için tıklayın)",
++    "auto_refresh_off_hint": "Otomatik yenileme kapalı (2sn yenilemeyi başlatmak için tıklayın)"
+   },
+   "antigravity_subscription": {
+     "plan_unknown": "Bilinmiyor",
+diff --git a/src/i18n/locales/vi.json b/src/i18n/locales/vi.json
+index 77808b2..8b8ba14 100644
+--- a/src/i18n/locales/vi.json
++++ b/src/i18n/locales/vi.json
+@@ -509,7 +509,17 @@
+     "spending_label": "Chi tiêu",
+     "spending_since": "từ {{date}}",
+     "spending_tokens_short": "{{tokens}} tok",
+-    "spending_tooltip": "Tổng chi tiêu: {{total}} (đầu ra {{output}})\nLượt gọi: {{executions}} · Ngày thêm: {{since}}\nToken: đầu vào {{inputTokens}} · đầu ra {{outputTokens}} · đọc cache {{cacheReadTokens}}"
++    "spending_tooltip": "Tổng chi tiêu: {{total}} (đầu ra {{output}})\nLượt gọi: {{executions}} · Ngày thêm: {{since}}\nToken: đầu vào {{inputTokens}} · đầu ra {{outputTokens}} · đọc cache {{cacheReadTokens}}",
++    "rpm_label": "RPM",
++    "rpm_value_limited": "{{used}} / {{limit}}",
++    "rpm_value_observed": "{{used}}/phút",
++    "rpm_in_flight": "{{count}} đang chạy",
++    "rpm_reset_short": "{{seconds}}s",
++    "rpm_tooltip_limited": "RPM cửa sổ trượt 60s: {{used}} / {{limit}}\nĐang xử lý: {{inFlight}} · Mở lại sau: {{reset}}",
++    "rpm_tooltip_observed": "RPM cửa sổ trượt 60s: {{used}}/phút (không giới hạn)\nĐang xử lý: {{inFlight}}",
++    "auto_refresh_button": "Tự động 2s",
++    "auto_refresh_on_hint": "Đang tự động làm mới mỗi 2s (nhấn để tạm dừng)",
++    "auto_refresh_off_hint": "Đã tạm dừng tự động làm mới (nhấn để bật 2s)"
+   },
+   "antigravity_subscription": {
+     "plan_unknown": "Không rõ",
+diff --git a/src/i18n/locales/zh-CN.json b/src/i18n/locales/zh-CN.json
+index 1b02e4e..89bc009 100644
+--- a/src/i18n/locales/zh-CN.json
++++ b/src/i18n/locales/zh-CN.json
+@@ -507,7 +507,17 @@
+     "spending_label": "累计花费",
+     "spending_since": "自 {{date}}",
+     "spending_tokens_short": "{{tokens}} tok",
+-    "spending_tooltip": "自加入以来累计花费：{{total}}（输出 {{output}}）\n调用次数：{{executions}} · 加入日期：{{since}}\nToken：输入 {{inputTokens}} · 输出 {{outputTokens}} · 缓存读 {{cacheReadTokens}}"
++    "spending_tooltip": "自加入以来累计花费：{{total}}（输出 {{output}}）\n调用次数：{{executions}} · 加入日期：{{since}}\nToken：输入 {{inputTokens}} · 输出 {{outputTokens}} · 缓存读 {{cacheReadTokens}}",
++    "rpm_label": "实时 RPM",
++    "rpm_value_limited": "{{used}} / {{limit}}",
++    "rpm_value_observed": "{{used}}/分",
++    "rpm_in_flight": "并发 {{count}}",
++    "rpm_reset_short": "{{seconds}}s",
++    "rpm_tooltip_limited": "60 秒滑动窗口 RPM：{{used}} / {{limit}}\n当前并发：{{inFlight}} · 释放倒计时：{{reset}}",
++    "rpm_tooltip_observed": "60 秒滑动窗口 RPM：{{used}}/分（不限上限）\n当前并发：{{inFlight}}",
++    "auto_refresh_button": "自动刷新 2s",
++    "auto_refresh_on_hint": "每 2 秒自动刷新中（点击暂停）",
++    "auto_refresh_off_hint": "自动刷新已暂停（点击开启 2 秒刷新）"
+   },
+   "antigravity_subscription": {
+     "plan_unknown": "未知",
+diff --git a/src/i18n/locales/zh-TW.json b/src/i18n/locales/zh-TW.json
+index 15ba9f5..d1ad673 100644
+--- a/src/i18n/locales/zh-TW.json
++++ b/src/i18n/locales/zh-TW.json
+@@ -507,7 +507,17 @@
+     "spending_label": "累計花費",
+     "spending_since": "自 {{date}}",
+     "spending_tokens_short": "{{tokens}} tok",
+-    "spending_tooltip": "自加入以來累計花費：{{total}}（輸出 {{output}}）\n呼叫次數：{{executions}} · 加入日期：{{since}}\nToken：輸入 {{inputTokens}} · 輸出 {{outputTokens}} · 快取讀取 {{cacheReadTokens}}"
++    "spending_tooltip": "自加入以來累計花費：{{total}}（輸出 {{output}}）\n呼叫次數：{{executions}} · 加入日期：{{since}}\nToken：輸入 {{inputTokens}} · 輸出 {{outputTokens}} · 快取讀取 {{cacheReadTokens}}",
++    "rpm_label": "即時 RPM",
++    "rpm_value_limited": "{{used}} / {{limit}}",
++    "rpm_value_observed": "{{used}}/分",
++    "rpm_in_flight": "並行 {{count}}",
++    "rpm_reset_short": "{{seconds}}s",
++    "rpm_tooltip_limited": "60 秒滑動視窗 RPM：{{used}} / {{limit}}\n目前並行：{{inFlight}} · 釋放倒數：{{reset}}",
++    "rpm_tooltip_observed": "60 秒滑動視窗 RPM：{{used}}/分（不限上限）\n目前並行：{{inFlight}}",
++    "auto_refresh_button": "自動重新整理 2s",
++    "auto_refresh_on_hint": "每 2 秒自動重新整理中（點擊暫停）",
++    "auto_refresh_off_hint": "自動重新整理已暫停（點擊開啟 2 秒重新整理）"
+   },
+   "antigravity_subscription": {
+     "plan_unknown": "未知",
+diff --git a/src/services/api/authFiles.ts b/src/services/api/authFiles.ts
+index 3c7a0f1..8067c25 100644
+--- a/src/services/api/authFiles.ts
++++ b/src/services/api/authFiles.ts
+@@ -21,6 +21,7 @@ import {
+   normalizeAuthFileRefreshError,
+ } from './authFileErrors';
+ import { normalizeAuthFileUsageAccounting } from './authFileSpending';
++import { normalizeAuthFileRuntimeMetrics } from './authFileRpm';
+ 
+ type AuthFileStatusResponse = { status: string; disabled: boolean };
+ export type AuthFileLookup = { name: string; authIndex?: string };
+@@ -301,6 +302,9 @@ const normalizeAuthFileEntry = (
+   const usageAccounting = normalizeAuthFileUsageAccounting(
+     entry['usage_accounting'] ?? entry.usageAccounting
+   );
++  const runtimeMetrics = normalizeAuthFileRuntimeMetrics(
++    entry['runtime_metrics'] ?? entry.runtimeMetrics
++  );
+ 
+   return {
+     ...entry,
+@@ -310,6 +314,7 @@ const normalizeAuthFileEntry = (
+     siwcExpiresAt: readTextField(entry, 'siwc_expires_at') || undefined,
+     cooldownSnapshot: normalizeAuthFileCooldowns(entry.cooldowns, observedAt, receivedAtMs),
+     ...(usageAccounting ? { usageAccounting } : {}),
++    ...(runtimeMetrics ? { runtimeMetrics } : {}),
+     runtimeOnly: readRuntimeOnlyField(entry),
+     authIndex: normalizeRecentRequestAuthIndex(entry['auth_index'] ?? entry.authIndex),
+     ...(supportsQuota !== undefined ? { supportsQuota } : {}),
+diff --git a/src/types/authFile.ts b/src/types/authFile.ts
+index ee4afa4..73ff2df 100644
+--- a/src/types/authFile.ts
++++ b/src/types/authFile.ts
+@@ -77,6 +77,13 @@ export interface AuthFileUsageAccounting {
+   missingUsageEvents: number;
+ }
+ 
++export interface AuthFileRuntimeMetrics {
++  rpmUsed: number;
++  rpmLimit: number;
++  rpmResetSeconds?: number;
++  inFlight: number;
++}
++
+ export interface AuthFileItem {
+   name: string;
+   siwcBindSupported?: boolean;
+@@ -128,6 +135,8 @@ export interface AuthFileItem {
+   cooldownSnapshot?: AuthFileCooldownSnapshot;
+   /** Durable lifetime spending and token totals since account addition. */
+   usageAccounting?: AuthFileUsageAccounting;
++  /** Live 60-second sliding-window RPM and in-flight count from v8 credentials. */
++  runtimeMetrics?: AuthFileRuntimeMetrics;
+   [key: string]: unknown;
+ }
+ 
