@@ -22,6 +22,8 @@ func (data *ClaudeTokenData) ApplyProfileMetadata(metadata *map[string]any) {
 	}
 	if previous.Conflicts(incoming) {
 		delete(m, seat.FableOverride)
+		delete(m, "organization_type")
+		delete(m, "rate_limit_tier")
 		// Explicit empties also mask any previous typed storage fields when flattened.
 		m["account_uuid"], m["organization_uuid"] = "", ""
 		m["organization_name"], m["email"] = "", ""
@@ -41,6 +43,33 @@ func (data *ClaudeTokenData) ApplyProfileMetadata(metadata *map[string]any) {
 	} {
 		if value = strings.TrimSpace(value); value != "" {
 			m[key] = value
+		}
+	}
+	orgType := strings.TrimSpace(data.OrganizationType)
+	rateLimitTier := strings.TrimSpace(data.RateLimitTier)
+	if data.ProfileResolved {
+		if orgType != "" {
+			m["organization_type"] = orgType
+		} else {
+			delete(m, "organization_type")
+		}
+		if rateLimitTier != "" {
+			m["rate_limit_tier"] = rateLimitTier
+		} else {
+			delete(m, "rate_limit_tier")
+		}
+	} else {
+		prevOrgType := ""
+		if rawPrev, ok := m["organization_type"].(string); ok {
+			prevOrgType = strings.TrimSpace(rawPrev)
+		}
+		if orgType != "" {
+			m["organization_type"] = orgType
+		}
+		if rateLimitTier != "" {
+			m["rate_limit_tier"] = rateLimitTier
+		} else if orgType != "" && prevOrgType != "" && orgType != prevOrgType {
+			delete(m, "rate_limit_tier")
 		}
 	}
 }

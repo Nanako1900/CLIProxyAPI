@@ -770,8 +770,35 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	seedInitialForceCooldownDeadlines(auth)
 	if auth.Disabled || auth.Status == StatusDisabled {
 		cooldownStateChanged = clearCooldownStateForAuth(auth, now) || cooldownStateChanged
-	} else if m.cooldownDisabledForAuth(auth) {
-		cooldownStateChanged = clearDisabledCooldownStateForAuth(auth, now) || cooldownStateChanged
+	} else {
+		wasAccountOnHold := hasClaudeAccountOnHoldDisabled(existing)
+		if clearClaudeAccountOnHoldMetadata(auth) {
+			cooldownStateChanged = true
+		}
+		if isClaudeAccountOnHoldResultError(auth.RefreshError) {
+			auth.RefreshError = nil
+			cooldownStateChanged = true
+		}
+		if isClaudeAccountOnHoldResultError(auth.LastError) {
+			auth.LastError = nil
+			cooldownStateChanged = true
+		}
+		if strings.EqualFold(strings.TrimSpace(auth.StatusMessage), claudeAccountOnHoldCode) {
+			auth.StatusMessage = ""
+			cooldownStateChanged = true
+		}
+		if wasAccountOnHold && auth.Unavailable &&
+			!auth.NextRetryAfter.After(now) &&
+			!(auth.Quota.Exceeded && auth.Quota.NextRecoverAt.After(now)) &&
+			!auth.credentialRetryAfter.After(now) &&
+			!effectiveAuthForceUntil(auth).After(now) &&
+			!hasUnauthorizedAuthFailure(auth) {
+			auth.Unavailable = false
+			cooldownStateChanged = true
+		}
+		if m.cooldownDisabledForAuth(auth) {
+			cooldownStateChanged = clearDisabledCooldownStateForAuth(auth, now) || cooldownStateChanged
+		}
 	}
 	if existing.Metadata != nil {
 		if persistedHints, hasHints := existing.Metadata["antigravity_capability_hints"]; hasHints {

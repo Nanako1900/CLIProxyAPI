@@ -152,7 +152,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 		err = e.applyAntigravityUpstreamError(ctx, auth, selection.ID, useCredits, replayScope, httpResp.StatusCode, httpResp.Header, bodyBytes)
 		return nil, err
 	}
-	if len(replayRequestPayload) == 0 {
+	if len(replayRequestPayload) == 0 && replayScope.valid() {
 		replayRequestPayload = requestPayload
 	}
 	replayAccumulator := newAntigravityReasoningReplayAccumulator(replayScope, replayRequestPayload)
