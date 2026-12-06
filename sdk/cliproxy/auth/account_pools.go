@@ -96,9 +96,16 @@ func (m *Manager) checkPoolScope(ctx context.Context) error {
 // admitPool revalidates a selected snapshot and fences membership changes for the
 // lifetime of the upstream operation. It never holds m.mu over network I/O.
 func (m *Manager) admitPool(ctx context.Context, selected *Auth, upstreamModel string) (func(), error) {
-	releaseCapacity, errCapacity := m.acquireScheduledPool(ctx)
-	if errCapacity != nil {
-		return nil, errCapacity
+	var releaseCapacity func()
+	if state := scheduledRequest(ctx); state != nil {
+		releaseCapacity = state.takePendingCapacity()
+	}
+	if releaseCapacity == nil {
+		var errCapacity error
+		releaseCapacity, errCapacity = m.acquireScheduledPool(ctx)
+		if errCapacity != nil {
+			return nil, errCapacity
+		}
 	}
 	admitted := false
 	defer func() {
@@ -189,7 +196,9 @@ func finalizePoolRPM(ctx context.Context, a *Auth, err error) {
 		return
 	}
 	if a != nil {
-		state.commitPendingRPM(a.ID)
+		if !state.commitPendingRPM(a.ID) && state.runtime != nil && state.runtime.rpm != nil && state.runtime.rpm.enabled() {
+			state.runtime.rpm.recordBypass(a.ID, state.runtime.rpm.now())
+		}
 	}
 }
 
@@ -218,6 +227,7 @@ func (m *Manager) finalizeAccountRPMObservation(ctx context.Context, a *Auth, to
 
 func (m *Manager) executeInPool(ctx context.Context, target ProviderExecutor, a *Auth, req executor.Request, opts executor.Options) (executor.Response, error) {
 	if err := checkPoolRequest(ctx, req); err != nil {
+		m.refundPendingPoolRPM(ctx)
 		return executor.Response{}, err
 	}
 	release, err := m.admitPool(ctx, a, req.Model)
@@ -235,6 +245,7 @@ func (m *Manager) executeInPool(ctx context.Context, target ProviderExecutor, a 
 
 func (m *Manager) countInPool(ctx context.Context, target ProviderExecutor, a *Auth, req executor.Request, opts executor.Options) (executor.Response, error) {
 	if err := checkPoolRequest(ctx, req); err != nil {
+		m.refundPendingPoolRPM(ctx)
 		return executor.Response{}, err
 	}
 	release, err := m.admitPool(ctx, a, req.Model)
@@ -252,6 +263,7 @@ func (m *Manager) countInPool(ctx context.Context, target ProviderExecutor, a *A
 
 func (m *Manager) streamInPool(ctx context.Context, target ProviderExecutor, a *Auth, req executor.Request, opts executor.Options) (*executor.StreamResult, error) {
 	if err := checkPoolRequest(ctx, req); err != nil {
+		m.refundPendingPoolRPM(ctx)
 		return nil, err
 	}
 	release, err := m.admitPool(ctx, a, req.Model)

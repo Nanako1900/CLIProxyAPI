@@ -5,8 +5,10 @@ export type PoolRulePreset = 'default' | 'gpt-rpm-guard';
 
 export type PoolRateLimit = {
   'per-account-rpm': number;
+  burst?: number;
   'max-queued': number;
   'max-wait'?: string;
+  'affinity-wait'?: string;
 };
 
 export type PoolPolicy = {
@@ -224,15 +226,28 @@ export function normalizePolicy(policy: PoolPolicy): PoolPolicy {
     delete next.selection['max-quota-age'];
   }
   const rl = next['rate-limit'];
-  if (!rl || (rl['per-account-rpm'] <= 0 && rl['max-queued'] <= 0 && (!rl['max-wait'] || rl['max-wait'] === '0s'))) {
+  if (
+    !rl ||
+    (rl['per-account-rpm'] <= 0 &&
+      (!rl.burst || rl.burst <= 0) &&
+      rl['max-queued'] <= 0 &&
+      (!rl['max-wait'] || rl['max-wait'] === '0s') &&
+      (!rl['affinity-wait'] || rl['affinity-wait'] === '0s'))
+  ) {
     next['rate-limit'] = { 'per-account-rpm': 0, 'max-queued': 0 };
   } else {
     const cleanRL: PoolRateLimit = {
       'per-account-rpm': rl['per-account-rpm'] || 0,
       'max-queued': rl['max-queued'] || 0,
     };
+    if (rl.burst !== undefined && rl.burst > 0) {
+      cleanRL.burst = rl.burst;
+    }
     if (rl['max-wait'] && rl['max-wait'].trim() !== '') {
       cleanRL['max-wait'] = rl['max-wait'].trim();
+    }
+    if (rl['affinity-wait'] && rl['affinity-wait'].trim() !== '') {
+      cleanRL['affinity-wait'] = rl['affinity-wait'].trim();
     }
     next['rate-limit'] = cleanRL;
   }
@@ -264,8 +279,10 @@ export function makePolicyDraft(snapshot: WorkspaceSnapshot): PolicyDraft {
 }
 export const defaultGPTRPMGuardRateLimit: PoolRateLimit = {
   'per-account-rpm': 8,
+  burst: 2,
   'max-queued': 64,
   'max-wait': '15s',
+  'affinity-wait': '3s',
 };
 
 export function effectiveRulePreset(policy: PoolPolicy): PoolRulePreset {
@@ -277,12 +294,18 @@ export function applyRulePreset(policy: PoolPolicy, preset: PoolRulePreset): Poo
   const next = structuredClone(policy);
   if (preset === 'gpt-rpm-guard') {
     const current = next['rate-limit'];
+    const rpm =
+      current && current['per-account-rpm'] > 0
+        ? current['per-account-rpm']
+        : defaultGPTRPMGuardRateLimit['per-account-rpm'];
+    const burst =
+      current && current['per-account-rpm'] > 0 && current.burst !== undefined
+        ? Math.min(current.burst, rpm)
+        : Math.min(defaultGPTRPMGuardRateLimit.burst ?? 0, rpm);
     next['rule-preset'] = 'gpt-rpm-guard';
     next['rate-limit'] = {
-      'per-account-rpm':
-        current && current['per-account-rpm'] > 0
-          ? current['per-account-rpm']
-          : defaultGPTRPMGuardRateLimit['per-account-rpm'],
+      'per-account-rpm': rpm,
+      burst,
       'max-queued':
         current && current['per-account-rpm'] > 0
           ? current['max-queued']
@@ -291,6 +314,10 @@ export function applyRulePreset(policy: PoolPolicy, preset: PoolRulePreset): Poo
         current && current['per-account-rpm'] > 0 && current['max-wait']
           ? current['max-wait']
           : defaultGPTRPMGuardRateLimit['max-wait'],
+      'affinity-wait':
+        current && current['per-account-rpm'] > 0 && current['affinity-wait'] !== undefined
+          ? current['affinity-wait']
+          : defaultGPTRPMGuardRateLimit['affinity-wait'],
     };
     return next;
   }
@@ -441,6 +468,12 @@ export function validatePolicyDraftClient(
       errors['rate-limit.per-account-rpm'] =
         preset === 'gpt-rpm-guard' ? 'validation_rpm_positive' : 'validation_int_range';
     }
+    if (rl.burst !== undefined && rl.burst !== 0) {
+      const maxBurst = rl['per-account-rpm'] > 0 ? rl['per-account-rpm'] : 0;
+      if (maxBurst <= 0 || !isInt(rl.burst, 0, maxBurst)) {
+        errors['rate-limit.burst'] = 'validation_int_range';
+      }
+    }
     if (!isInt(rl['max-queued'], 0, 10000)) {
       errors['rate-limit.max-queued'] = 'validation_int_range';
     }
@@ -448,6 +481,12 @@ export function validatePolicyDraftClient(
       const waitMs = parseGoDurationMs(rl['max-wait']);
       if (waitMs === null || waitMs < 0 || waitMs > 5 * 60_000) {
         errors['rate-limit.max-wait'] = 'validation_wait_duration';
+      }
+    }
+    if (rl['affinity-wait'] !== undefined && rl['affinity-wait'].trim() !== '') {
+      const affMs = parseGoDurationMs(rl['affinity-wait']);
+      if (affMs === null || affMs < 0 || affMs > 30_000) {
+        errors['rate-limit.affinity-wait'] = 'validation_wait_duration';
       }
     }
   } else if (preset === 'gpt-rpm-guard') {
