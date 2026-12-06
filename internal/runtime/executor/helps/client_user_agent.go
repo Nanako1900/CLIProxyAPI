@@ -313,6 +313,7 @@ func ApplyConfiguredUserAgent(ctx context.Context, headers http.Header, cfg *con
 	}
 	if provider == "codex" {
 		ApplyCodexUALabHeadersForAuth(headers, cfg, auth)
+		ReconcileCodexTurnMetadataHeaders(headers, clientHeaders)
 		return
 	}
 	if provider != "claude" {

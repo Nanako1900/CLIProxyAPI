@@ -3,6 +3,8 @@ package helps
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -10,11 +12,15 @@ import (
 	"time"
 
 	utlstls "github.com/refraction-networking/utls"
+	codexauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	internalcache "github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/httpwire"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/httptransport"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
+	log "github.com/sirupsen/logrus"
+	"golang.org/x/net/http2"
 	"golang.org/x/net/proxy"
 )
 
@@ -160,6 +166,79 @@ func ApplyCodexUALabWebsocketHeadersForAuth(headers http.Header, cfg *config.Con
 	applyCodexUALabCoreHeaders(headers, hd)
 }
 
+// ReconcileCodexTurnMetadataHeaders removes client-supplied turn metadata or
+// attestation headers when the effective outbound Codex identity (Originator /
+// User-Agent) belongs to a different product family than the incoming client or
+// contradicts markers embedded inside X-Codex-Turn-Metadata.
+func ReconcileCodexTurnMetadataHeaders(headers http.Header, clientHeaders http.Header) {
+	if headers == nil {
+		return
+	}
+	outFamily := codexClientFamily(headers)
+	if outFamily == "" {
+		return
+	}
+	meta := HeaderValueCaseInsensitive(headers, "X-Codex-Turn-Metadata")
+	attest := HeaderValueCaseInsensitive(headers, "X-Oai-Attestation")
+	if meta == "" && attest == "" {
+		return
+	}
+
+	lowerMeta := strings.ToLower(meta)
+	if inFamily := codexClientFamily(clientHeaders); inFamily != "" && inFamily != outFamily {
+		// Device attestation is cryptographically bound to the original client binary.
+		deleteHeaderFolded(headers, "X-Oai-Attestation")
+		if outFamily == "codex_exec" || codexTurnMetadataConflictsWithFamily(lowerMeta, outFamily) {
+			deleteHeaderFolded(headers, "X-Codex-Turn-Metadata")
+		}
+		return
+	}
+
+	if lowerMeta == "" {
+		return
+	}
+	if codexTurnMetadataConflictsWithFamily(lowerMeta, outFamily) {
+		deleteHeaderFolded(headers, "X-Codex-Turn-Metadata")
+		deleteHeaderFolded(headers, "X-Oai-Attestation")
+	}
+}
+
+func codexTurnMetadataConflictsWithFamily(lowerMeta, outFamily string) bool {
+	if lowerMeta == "" || outFamily == "" {
+		return false
+	}
+	if outFamily != "codex_desktop" && (strings.Contains(lowerMeta, `"desktop_app"`) || strings.Contains(lowerMeta, `"codex desktop"`) || strings.Contains(lowerMeta, `"composer"`)) {
+		return true
+	}
+	if outFamily != "codex_vscode" && strings.Contains(lowerMeta, `"codex_vscode"`) {
+		return true
+	}
+	if outFamily == "codex_exec" && (strings.Contains(lowerMeta, `"codex-tui"`) || strings.Contains(lowerMeta, `"tui"`) || strings.Contains(lowerMeta, `"installation_id"`)) {
+		return true
+	}
+	return false
+}
+
+func codexClientFamily(headers http.Header) string {
+	if headers == nil {
+		return ""
+	}
+	originator := strings.ToLower(strings.TrimSpace(HeaderValueCaseInsensitive(headers, "Originator")))
+	ua := strings.ToLower(strings.TrimSpace(HeaderValueCaseInsensitive(headers, "User-Agent")))
+	switch {
+	case originator == "codex desktop" || strings.HasPrefix(originator, "codex_desktop") || strings.Contains(ua, "codex desktop") || strings.Contains(ua, "desktop_app"):
+		return "codex_desktop"
+	case originator == "codex_exec" || strings.HasPrefix(ua, "codex_exec/"):
+		return "codex_exec"
+	case originator == "codex_vscode" || strings.Contains(ua, "codex_vscode"):
+		return "codex_vscode"
+	case originator == "codex-tui" || originator == "codex_cli_rs" || strings.HasPrefix(ua, "codex-tui/") || strings.HasPrefix(ua, "codex_cli_rs/"):
+		return "codex_tui"
+	default:
+		return ""
+	}
+}
+
 func applyCodexUALabCoreHeaders(headers http.Header, hd config.CodexHeaderDefaults) {
 	if ua := strings.TrimSpace(hd.UserAgent); ua != "" && !strings.EqualFold(ua, "auto") && config.ValidUserAgent(ua) {
 		setClientUserAgent(headers, ua)
@@ -207,12 +286,78 @@ func headerOrderContains(order []string, target string) bool {
 func isProtectedCodexHeader(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "authorization", "cookie", "host", "content-length", "transfer-encoding", "connection",
-		"x-oai-attestation", "x-codex-turn-metadata", "x-codex-window-id", "x-client-request-id",
+		"chatgpt-account-id",
+		"x-oai-attestation", "x-codex-turn-metadata", "x-codex-turn-state", "x-codex-routing-hint",
+		"x-codex-window-id", "x-client-request-id",
+		"x-codex-exclude", "x-codex-exclude-stream-fields",
 		"session-id", "session_id", "thread-id", "conversation_id":
 		return true
 	default:
 		return false
 	}
+}
+
+// codexOAuthWireHeaders lists ChatGPT/Codex headers that may be added at request
+// time even when absent from a local reverse-proxy capture (e.g. a relay capture
+// without OAuth headers). Ensuring they appear before host/content-length keeps
+// HTTP/1.1 wire casing and placement consistent.
+var codexOAuthWireHeaders = []string{
+	"chatgpt-account-id",
+	"x-codex-routing-hint",
+	"x-codex-turn-state",
+	"version",
+	"content-encoding",
+	"x-openai-internal-codex-responses-lite",
+	"session_id",
+	"conversation_id",
+	"openai-beta",
+}
+
+func normalizeCodexWireHeaderOrder(order []string) []string {
+	if len(order) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(order)+len(codexOAuthWireHeaders))
+	cleaned := make([]string, 0, len(order)+len(codexOAuthWireHeaders))
+	for _, name := range order {
+		trimmed := strings.TrimSpace(name)
+		if trimmed == "" {
+			continue
+		}
+		lower := strings.ToLower(trimmed)
+		if _, dup := seen[lower]; dup {
+			continue
+		}
+		seen[lower] = struct{}{}
+		cleaned = append(cleaned, trimmed)
+	}
+	if len(cleaned) == 0 {
+		return nil
+	}
+	var missing []string
+	for _, candidate := range codexOAuthWireHeaders {
+		if _, ok := seen[candidate]; !ok {
+			missing = append(missing, candidate)
+		}
+	}
+	if len(missing) == 0 {
+		return cleaned
+	}
+	insertAt := len(cleaned)
+	for idx, name := range cleaned {
+		switch strings.ToLower(name) {
+		case "host", "content-length":
+			insertAt = idx
+		}
+		if insertAt != len(cleaned) {
+			break
+		}
+	}
+	out := make([]string, 0, len(cleaned)+len(missing))
+	out = append(out, cleaned[:insertAt]...)
+	out = append(out, missing...)
+	out = append(out, cleaned[insertAt:]...)
+	return out
 }
 
 const codexOrderedTransportCacheCapacity = 64
@@ -226,18 +371,154 @@ var codexOrderedTransportCache = internalcache.NewBoundedLRU[string, http.RoundT
 	},
 )
 
-// NewCodexHTTPClient returns an HTTP client for Codex upstream requests.
-// When neither HeaderOrder nor ForceHTTP1 is configured in CodexHeaderDefaults,
-// it delegates directly to NewUtlsHTTPClient. When HeaderOrder or ForceHTTP1 is
-// configured from a pasted UALab profile, it sends HTTP/1.1 requests with
-// httpwire.NewOrderedRequestConn so outgoing wire headers match the local
-// capture's exact lowercase casing and order (preserving a Chrome HTTP/1.1 TLS
-// ClientHello for chatgpt.com).
-func NewCodexHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, timeout time.Duration) (clientOut *http.Client) {
-	if cfg == nil || (len(cfg.CodexHeaderDefaults.HeaderOrder) == 0 && !cfg.CodexHeaderDefaults.ForceHTTP1) {
-		return NewUtlsHTTPClient(ctx, cfg, auth, timeout)
+// codexRustlsRoundTripper routes protected Codex HTTPS endpoints (chatgpt.com,
+// api.openai.com, auth.openai.com) over a fresh per-request rustls uTLS
+// connection negotiating HTTP/2 (ALPN ["h2", "http/1.1"]). Closing the response
+// body closes the underlying connection, eliminating cross-account socket reuse
+// and stale-pool EOFs while matching native Codex CLI's JA4 fingerprint.
+type codexRustlsRoundTripper struct {
+	dialer   proxy.Dialer
+	orderFn  httpwire.RequestHeaderOrder
+	roots    *x509.CertPool
+	fallback http.RoundTripper
+}
+
+func (t *codexRustlsRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req != nil && req.URL != nil && strings.EqualFold(req.URL.Scheme, "https") && codexauth.IsCodexProtectedHost(req.URL.Hostname()) {
+		return t.roundTripProtected(req)
+	}
+	if t.fallback == nil {
+		return nil, fmt.Errorf("codex rustls transport: missing fallback round tripper")
+	}
+	return t.fallback.RoundTrip(req)
+}
+
+func (t *codexRustlsRoundTripper) CloseIdleConnections() {
+	if tr, ok := t.fallback.(interface{ CloseIdleConnections() }); ok {
+		tr.CloseIdleConnections()
+	}
+}
+
+func (t *codexRustlsRoundTripper) roundTripProtected(req *http.Request) (*http.Response, error) {
+	hostname := req.URL.Hostname()
+	port := req.URL.Port()
+	if port == "" {
+		port = "443"
+	}
+	addr := net.JoinHostPort(hostname, port)
+
+	conn, errDial := dialCodexRawConn(req.Context(), t.dialer, "tcp", addr)
+	if errDial != nil {
+		return nil, fmt.Errorf("codex rustls tls: dial upstream: %w", errDial)
 	}
 
+	handshakeCtx, cancelHandshake := handshakeContext(req.Context())
+	defer cancelHandshake()
+	uconn, errTLS := codexauth.DialCodexRustlsTLS(handshakeCtx, conn, hostname, []string{"h2", "http/1.1"}, t.roots)
+	if errTLS != nil {
+		errTLS = classifyHandshakeError(req.Context(), handshakeCtx, errTLS)
+		_ = conn.Close()
+		return nil, fmt.Errorf("codex rustls tls: handshake upstream: %w", errTLS)
+	}
+
+	return roundTripCodexRustlsConnection(req, uconn, t.orderFn)
+}
+
+func roundTripCodexRustlsConnection(req *http.Request, tlsConn *utlstls.UConn, orderFn httpwire.RequestHeaderOrder) (*http.Response, error) {
+	closeConnection := func() error {
+		if errClose := tlsConn.Close(); errClose != nil && !errors.Is(errClose, net.ErrClosed) {
+			return errClose
+		}
+		return nil
+	}
+
+	var resp *http.Response
+	var err error
+	switch protocol := tlsConn.ConnectionState().NegotiatedProtocol; protocol {
+	case "h2":
+		h2Conn, errClientConn := (&http2.Transport{}).NewClientConn(tlsConn)
+		if errClientConn != nil {
+			err = fmt.Errorf("codex rustls: initialize HTTP/2 connection: %w", errClientConn)
+			break
+		}
+		closeConnection = h2Conn.Close
+		resp, err = h2Conn.RoundTrip(req)
+	case "", "http/1.1":
+		var wireConn net.Conn = tlsConn
+		if orderFn != nil {
+			wireConn = httpwire.NewOrderedRequestConn(tlsConn, orderFn)
+		}
+		transport := &http.Transport{
+			MaxIdleConnsPerHost: -1,
+			ForceAttemptHTTP2:   false,
+			TLSNextProto:        make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
+			DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
+				return wireConn, nil
+			},
+		}
+		resp, err = transport.RoundTrip(req)
+		transport.CloseIdleConnections()
+	default:
+		err = fmt.Errorf("codex rustls: unsupported negotiated protocol %q", protocol)
+	}
+
+	if err != nil {
+		if errClose := closeConnection(); errClose != nil {
+			log.Debugf("codex rustls: close connection after round trip failure: %v", errClose)
+		}
+		return nil, err
+	}
+	if resp == nil {
+		if errClose := closeConnection(); errClose != nil {
+			log.Debugf("codex rustls: close connection after empty response: %v", errClose)
+		}
+		return nil, fmt.Errorf("codex rustls: upstream returned an empty response")
+	}
+	if resp.Body == nil {
+		resp.Body = http.NoBody
+	}
+	resp.Body = &closeConnectionBody{
+		ReadCloser:      resp.Body,
+		closeConnection: closeConnection,
+	}
+	return resp, nil
+}
+
+func dialCodexRawConn(ctx context.Context, dialer proxy.Dialer, network, addr string) (net.Conn, error) {
+	if dialer == nil {
+		dialer = proxy.Direct
+	}
+	var (
+		conn net.Conn
+		err  error
+	)
+	if contextDialer, ok := dialer.(proxy.ContextDialer); ok {
+		conn, err = contextDialer.DialContext(ctx, network, addr)
+	} else {
+		conn, err = dialer.Dial(network, addr)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return stampProxyKeepAlive(conn), nil
+}
+
+func makeCodexHeaderOrderFunc(order []string) httpwire.RequestHeaderOrder {
+	normalized := normalizeCodexWireHeaderOrder(order)
+	if len(normalized) == 0 {
+		return nil
+	}
+	return func(_, _ string) []string { return normalized }
+}
+
+// NewCodexHTTPClient returns an HTTP client for Codex upstream requests.
+// Protected OpenAI/ChatGPT HTTPS endpoints always use a fresh per-request
+// native Codex rustls uTLS connection negotiating HTTP/2 (avoiding cross-account
+// socket sharing, stale keep-alive EOFs, and malformed HTTP/1.1 Chrome ALPS).
+// Non-protected or plain-HTTP hosts use either the short-lived ordered HTTP/1.1
+// transport (when HeaderOrder/ForceHTTP1 are configured) or the standard
+// proxy-aware fallback transport.
+func NewCodexHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, timeout time.Duration) (clientOut *http.Client) {
 	proxyURL := effectiveProxyURL(ctx, cfg, auth)
 	if proxyURL == "" && ctx != nil {
 		if rt, ok := ctx.Value("cliproxy.roundtripper").(http.RoundTripper); ok && rt != nil {
@@ -245,7 +526,10 @@ func NewCodexHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxya
 		}
 	}
 
-	handshakeTimeout := cfg.TLSHandshakeTimeout()
+	var handshakeTimeout time.Duration
+	if cfg != nil {
+		handshakeTimeout = cfg.TLSHandshakeTimeout()
+	}
 	defer func() {
 		clientOut = httptransport.Decorate(ctx, clientOut)
 		if clientOut != nil && handshakeTimeout > 0 {
@@ -253,11 +537,43 @@ func NewCodexHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxya
 		}
 	}()
 
-	order := append([]string(nil), cfg.CodexHeaderDefaults.HeaderOrder...)
-	cacheKey := proxyURL + "\x00" + strings.Join(order, ",")
-	rt := codexOrderedTransportCache.GetOrAdd(cacheKey, func() http.RoundTripper {
-		return newCodexOrderedTransport(proxyURL, order)
-	})
+	var order []string
+	useOrderedFallback := false
+	if cfg != nil && (len(cfg.CodexHeaderDefaults.HeaderOrder) > 0 || cfg.CodexHeaderDefaults.ForceHTTP1) {
+		order = normalizeCodexWireHeaderOrder(cfg.CodexHeaderDefaults.HeaderOrder)
+		useOrderedFallback = true
+	}
+
+	var rt http.RoundTripper
+	if useOrderedFallback {
+		cacheKey := proxyURL + "\x00" + strings.Join(order, ",")
+		rt = codexOrderedTransportCache.GetOrAdd(cacheKey, func() http.RoundTripper {
+			dialer := geminiDialerForProxy(proxyURL)
+			return &codexRustlsRoundTripper{
+				dialer:   dialer,
+				orderFn:  makeCodexHeaderOrderFunc(order),
+				fallback: newCodexOrderedTransportForDialer(dialer, order, nil),
+			}
+		})
+	} else {
+		dialer := geminiDialerForProxy(proxyURL)
+		var fallback http.RoundTripper = http.DefaultTransport
+		if proxyURL != "" {
+			if transport := pooledProxyTransport(proxyURL, cfg, auth); transport != nil {
+				fallback = transport
+			} else {
+				fallback = failingProxyRoundTripper{
+					err: fmt.Errorf("codex fallback: invalid proxy %q", proxyutil.Redact(proxyURL)),
+				}
+			}
+		} else if transport := pooledProxyTransport("", cfg, auth); transport != nil {
+			fallback = transport
+		}
+		rt = &codexRustlsRoundTripper{
+			dialer:   dialer,
+			fallback: fallback,
+		}
+	}
 
 	client := &http.Client{Transport: rt}
 	if timeout > 0 {
@@ -279,51 +595,38 @@ var codexAPICallTransportCache = internalcache.NewBoundedLRU[string, http.RoundT
 	},
 )
 
-// NewCodexAPICallTransport returns an HTTP/1.1 transport for management APICall
-// requests targeting Codex/ChatGPT (e.g. wham/usage, subscriptions, reset
-// credits). It applies the pasted UALab HeaderOrder, uses Chrome HTTP/1.1 ALPN
-// uTLS for chatgpt.com, never reads environment proxies, and fails closed on
-// invalid proxy configurations to prevent IP leakage.
+// NewCodexAPICallTransport returns an isolated native Codex rustls transport
+// for management APICall requests targeting Codex/ChatGPT (e.g. wham/usage,
+// subscriptions, reset credits). It never shares idle connections across
+// accounts, never reads environment proxies, and fails closed on invalid proxy
+// configurations to prevent IP leakage.
 func NewCodexAPICallTransport(cfg *config.Config, proxyURL string) http.RoundTripper {
 	var order []string
 	if cfg != nil && len(cfg.CodexHeaderDefaults.HeaderOrder) > 0 {
-		order = append([]string(nil), cfg.CodexHeaderDefaults.HeaderOrder...)
+		order = normalizeCodexWireHeaderOrder(cfg.CodexHeaderDefaults.HeaderOrder)
 	}
 	cacheKey := strings.TrimSpace(proxyURL) + "\x00" + strings.Join(order, ",")
 	return codexAPICallTransportCache.GetOrAdd(cacheKey, func() http.RoundTripper {
-		return newCodexOrderedTransportForDialer(strictAPICallDialerForProxy(proxyURL), order, nil)
+		dialer := strictAPICallDialerForProxy(proxyURL)
+		return &codexRustlsRoundTripper{
+			dialer:   dialer,
+			orderFn:  makeCodexHeaderOrderFunc(order),
+			fallback: newCodexOrderedTransportForDialer(dialer, order, nil),
+		}
 	})
 }
 
 func newCodexOrderedTransportForDialer(dialer proxy.Dialer, order []string, tlsConfigTemplate *tls.Config) *http.Transport {
-	var orderFn httpwire.RequestHeaderOrder
-	if len(order) > 0 {
-		copied := append([]string(nil), order...)
-		orderFn = func(_, _ string) []string { return copied }
-	}
+	orderFn := makeCodexHeaderOrderFunc(order)
 
 	dialRaw := func(ctx context.Context, network, addr string) (net.Conn, error) {
-		var (
-			conn net.Conn
-			err  error
-		)
-		if contextDialer, ok := dialer.(proxy.ContextDialer); ok {
-			conn, err = contextDialer.DialContext(ctx, network, addr)
-		} else {
-			conn, err = dialer.Dial(network, addr)
-		}
-		if err != nil {
-			return nil, err
-		}
-		return stampProxyKeepAlive(conn), nil
+		return dialCodexRawConn(ctx, dialer, network, addr)
 	}
 
 	return &http.Transport{
 		ForceAttemptHTTP2:   false,
 		TLSNextProto:        make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
-		MaxIdleConns:        100,
-		MaxIdleConnsPerHost: 8,
-		IdleConnTimeout:     90 * time.Second,
+		MaxIdleConnsPerHost: -1,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			conn, err := dialRaw(ctx, network, addr)
 			if err != nil {
@@ -341,7 +644,7 @@ func newCodexOrderedTransportForDialer(dialer proxy.Dialer, order []string, tlsC
 				_ = conn.Close()
 				return nil, fmt.Errorf("codex ordered tls: split upstream address: %w", errSplit)
 			}
-			if tlsConfigTemplate == nil && strings.EqualFold(host, "chatgpt.com") {
+			if tlsConfigTemplate == nil && codexauth.IsCodexProtectedHost(host) {
 				uconn, errUTLS := dialCodexChatGPTHTTP1TLS(ctx, conn, host)
 				if errUTLS != nil {
 					_ = conn.Close()
@@ -374,22 +677,10 @@ func newCodexOrderedTransportForDialer(dialer proxy.Dialer, order []string, tlsC
 }
 
 func dialCodexChatGPTHTTP1TLS(ctx context.Context, conn net.Conn, host string) (net.Conn, error) {
-	spec, errSpec := utlstls.UTLSIdToSpec(utlstls.HelloChrome_Auto)
-	if errSpec != nil {
-		return nil, fmt.Errorf("codex ordered tls: build chrome spec: %w", errSpec)
-	}
-	for _, ext := range spec.Extensions {
-		if alpn, ok := ext.(*utlstls.ALPNExtension); ok {
-			alpn.AlpnProtocols = []string{"http/1.1"}
-		}
-	}
-	uconn := utlstls.UClient(conn, &utlstls.Config{ServerName: host}, utlstls.HelloCustom)
-	if errPreset := uconn.ApplyPreset(&spec); errPreset != nil {
-		return nil, fmt.Errorf("codex ordered tls: apply chrome http/1.1 preset: %w", errPreset)
-	}
 	handshakeCtx, cancelHandshake := handshakeContext(ctx)
 	defer cancelHandshake()
-	if errHandshake := uconn.HandshakeContext(handshakeCtx); errHandshake != nil {
+	uconn, errHandshake := codexauth.DialCodexRustlsTLS(handshakeCtx, conn, host, []string{"http/1.1"}, nil)
+	if errHandshake != nil {
 		errHandshake = classifyHandshakeError(ctx, handshakeCtx, errHandshake)
 		return nil, fmt.Errorf("codex ordered tls: handshake upstream: %w", errHandshake)
 	}

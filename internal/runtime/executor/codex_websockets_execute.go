@@ -166,6 +166,7 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 	applyCodexRoutingHint(ctx, wsHeaders, auth, upstreamModel, body, opts.Headers)
 	applyModelHeaderOverrides(wsHeaders, upstreamModel)
 	helps.ApplyCodexUALabWebsocketHeadersForAuth(wsHeaders, e.cfg, auth)
+	helps.ReconcileCodexTurnMetadataHeaders(wsHeaders, opts.Headers)
 	if errValidate := helps.ValidateCodexHostedImageGenerationDoc(doc, wsHeaders, e.cfg, !useSIWC && !codexAuthUsesAPIKey(auth)); errValidate != nil {
 		return resp, errValidate
 	}

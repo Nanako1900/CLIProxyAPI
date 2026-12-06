@@ -594,6 +594,7 @@ func applyCodexHeadersWithSIWC(r *http.Request, auth *cliproxyauth.Auth, useSIWC
 	}
 	util.ApplyCustomHeadersFromAttrs(r, filterCodexAttrs(auth), ginHeaders)
 	helps.ApplyCodexUALabHeadersForAuth(r.Header, cfg, auth)
+	helps.ReconcileCodexTurnMetadataHeaders(r.Header, ginHeaders)
 }
 
 const codexRoutingHintHeader = "X-Codex-Routing-Hint"
