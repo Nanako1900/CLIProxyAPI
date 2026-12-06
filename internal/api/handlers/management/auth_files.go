@@ -135,8 +135,10 @@ func (h *Handler) ListAuthFiles(c *gin.Context) {
 	cooldownsKnown := !h.authManager.HomeEnabled()
 	var usageAccounts map[string]accounting.Account
 	var usageCurrency string
+	var runtimeMetrics map[string]coreauth.AccountRuntimeMetric
 	if quota.v8 {
 		usageAccounts, usageCurrency = h.lookupAuthUsageAccounting(auths)
+		runtimeMetrics = h.authManager.AccountRuntimeMetricsSnapshot()
 	}
 	if pagination.enabled {
 		matching := make([]*coreauth.Auth, 0, len(auths))
@@ -162,6 +164,9 @@ func (h *Handler) ListAuthFiles(c *gin.Context) {
 					if spending := buildUsageAccountingPayload(auth, usageAccounts, usageCurrency); spending != nil {
 						entry["usage_accounting"] = spending
 					}
+					if rt := buildRuntimeMetricsPayload(auth, runtimeMetrics); rt != nil {
+						entry["runtime_metrics"] = rt
+					}
 				}
 				files = append(files, entry)
 			}
@@ -183,6 +188,9 @@ func (h *Handler) ListAuthFiles(c *gin.Context) {
 				if spending := buildUsageAccountingPayload(auth, usageAccounts, usageCurrency); spending != nil {
 					entry["usage_accounting"] = spending
 				}
+				if rt := buildRuntimeMetricsPayload(auth, runtimeMetrics); rt != nil {
+					entry["runtime_metrics"] = rt
+				}
 			}
 			files = append(files, entry)
 		}
@@ -193,6 +201,25 @@ func (h *Handler) ListAuthFiles(c *gin.Context) {
 		return strings.ToLower(nameI) < strings.ToLower(nameJ)
 	})
 	c.JSON(200, gin.H{"observed_at": observedAt, "files": files})
+}
+
+func buildRuntimeMetricsPayload(auth *coreauth.Auth, metrics map[string]coreauth.AccountRuntimeMetric) gin.H {
+	if auth == nil || len(metrics) == 0 {
+		return nil
+	}
+	metric, ok := metrics[auth.ID]
+	if !ok {
+		return nil
+	}
+	payload := gin.H{
+		"rpm_used":  metric.RPMUsed,
+		"rpm_limit": metric.RPMLimit,
+		"in_flight": metric.InFlight,
+	}
+	if metric.RPMResetSeconds > 0 {
+		payload["rpm_reset_seconds"] = metric.RPMResetSeconds
+	}
+	return payload
 }
 
 func parseAuthFilesPagination(c *gin.Context) (authFilesPagination, error) {

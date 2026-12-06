@@ -39,6 +39,7 @@ git apply "$extension_dir/pool-scheduling.patch"
 git apply "$extension_dir/auth-file-errors.patch"
 git apply "$extension_dir/claude-team-seat.patch"
 git apply "$extension_dir/auth-file-spending.patch"
+git apply "$extension_dir/auth-file-rpm.patch"
 cp -R "$extension_dir/overlay/." .
 bun install --frozen-lockfile
 bun run verify

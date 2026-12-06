@@ -36,7 +36,7 @@ section. The page combines provider defaults, automatic release lookup history,
 credential overrides, searchable samples, editable identity policies and a header
 construction reference. Saved runtime state is separate from the draft; saves
 patch only changed leaves with ETag and connection-revision guards.
-`auth-file-spending.patch` normalizes v8 `usage_accounting` totals on credentials and renders durable lifetime spending (`¥` / `$`), token counts, and `added_at` dates directly on every `AuthFileCard` across all seven locales. The Gemini
+`auth-file-spending.patch` normalizes v8 `usage_accounting` totals on credentials and renders durable lifetime spending (`¥` / `$`), token counts, and `added_at` dates directly on every `AuthFileCard` across all seven locales. `auth-file-rpm.patch` normalizes v8 `runtime_metrics` (`rpm_used`, `rpm_limit`, `rpm_reset_seconds`, `in_flight`), renders live GPT/Codex RPM and in-flight counts directly below lifetime spending on `AuthFileCard`, and adds a 2-second silent auto-refresh toggle to `AuthFilesPage`. The Gemini
 tab controls User-Agent for native Gemini, Interactions, native Vertex AI and
 Gemini CLI OAuth inference through the optional plugin. The Gemini sample picker
 sends and displays only User-Agent.
