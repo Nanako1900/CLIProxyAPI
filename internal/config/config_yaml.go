@@ -95,6 +95,10 @@ func renderConfigSave(data []byte, persistCfg *Config, migrating bool) ([]byte, 
 	pruneMappingToGeneratedKeys(original.Content[0], generated.Content[0], "antigravity", "sensitive-patterns-replace")
 	pruneMappingToGeneratedKeys(original.Content[0], generated.Content[0], "devin", "sensitive-words-replace")
 	pruneMappingToGeneratedKeys(original.Content[0], generated.Content[0], "devin", "sensitive-patterns-replace")
+	pruneMappingToGeneratedKeys(original.Content[0], generated.Content[0], "codex-header-defaults")
+	pruneMappingToGeneratedKeys(original.Content[0], generated.Content[0], "codex-header-defaults", "extra-headers")
+	pruneMappingToGeneratedKeys(original.Content[0], generated.Content[0], "gemini-header-defaults")
+	pruneMappingToGeneratedKeys(original.Content[0], generated.Content[0], "gemini-header-defaults", "extra-headers")
 	replacePluginConfigsSubtree(original.Content[0], generated.Content[0])
 	if persistCfg != nil && persistCfg.Claude.OAuthIncludeCreateAPIKey == nil {
 		deleteYAMLPath(original.Content[0], "claude.oauth-include-create-api-key")
@@ -941,6 +945,9 @@ func shouldPruneNestedMappingKeys(path []string) bool {
 	parent := path[len(path)-2]
 	last := path[len(path)-1]
 	if last == "sensitive-words-replace" && (parent == "antigravity" || parent == "devin" || parent == "cloak") {
+		return true
+	}
+	if last == "extra-headers" && (parent == "codex-header-defaults" || parent == "gemini-header-defaults") {
 		return true
 	}
 	switch parent {

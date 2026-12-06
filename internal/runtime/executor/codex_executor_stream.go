@@ -103,7 +103,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	hasExplicitInstructions := instructionsResult.Exists() && strings.TrimSpace(instructionsResult.String()) != ""
 	ensureWebSearchToolForHistoryDoc(doc, opts.Headers)
 	if !useSIWC {
-		normalizeCodexInstructionsDoc(doc, preserveNativeOutput)
+		normalizeCodexInstructionsDoc(doc, preserveNativeOutput || skipCodexEmptyInstructions(req.Payload, opts))
 		if e.cfg == nil || e.cfg.DisableImageGeneration == config.DisableImageGenerationOff {
 			checkModel := req.Model
 			if strings.TrimSpace(checkModel) == "" {
@@ -147,8 +147,11 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	prepareHeaders := func(request *http.Request) {
 		applyCodexHeaders(request, auth, apiKey, true, e.cfg, opts.Headers)
 		applyCodexRoutingHint(ctx, request.Header, auth, upstreamModel, upstreamBody, opts.Headers)
-		applyModelHeaderOverrides(request.Header, upstreamModel)
-		helps.ApplyConfiguredUserAgent(request.Context(), request.Header, e.cfg, auth, "codex", opts.Headers)
+		if !useSIWC {
+			applyModelHeaderOverrides(request.Header, upstreamModel)
+			helps.ApplyConfiguredUserAgent(request.Context(), request.Header, e.cfg, auth, "codex", opts.Headers)
+			helps.ScrubCodexCorrelationForAuth(request.Context(), request.Header, nil, auth, upstreamModel)
+		}
 		alignCodexContentEncoding(request)
 	}
 	prepareHeaders(httpReq)
@@ -193,6 +196,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		return nil, err
 	}
 	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
+	helps.RecordCodexTurnStateOwner(httpResp.Header.Get("X-Codex-Turn-State"), authID)
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
 		data, readErr := io.ReadAll(httpResp.Body)
 		if errClose := httpResp.Body.Close(); errClose != nil {

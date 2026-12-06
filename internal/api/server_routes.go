@@ -367,7 +367,7 @@ func (s *Server) codexAlphaSearch(c *gin.Context) {
 	baseHeaders := make(http.Header)
 	baseHeaders.Set("Content-Type", "application/json")
 	baseHeaders.Set("Accept", "application/json")
-	for _, name := range []string{"Version", "Session_id", "X-Client-Request-Id"} {
+	for _, name := range []string{"Version", "Session-Id", "Session_id", "Thread-Id", "X-Client-Request-Id"} {
 		if value := strings.TrimSpace(c.GetHeader(name)); value != "" {
 			baseHeaders.Set(name, value)
 		}
@@ -380,9 +380,12 @@ func (s *Server) codexAlphaSearch(c *gin.Context) {
 	}
 	performRequest := func(current *auth.Auth) (*http.Response, error) {
 		headers := baseHeaders.Clone()
-		if accountID, ok := current.Metadata["account_id"].(string); ok && strings.TrimSpace(accountID) != "" {
-			headers.Set("Chatgpt-Account-Id", accountID)
+		if current.AuthKind() != auth.AuthKindAPIKey {
+			if accountID, ok := current.Metadata["account_id"].(string); ok && strings.TrimSpace(accountID) != "" {
+				headers.Set("Chatgpt-Account-Id", accountID)
+			}
 		}
+		helps.ScrubCodexCorrelationForAuth(ctx, headers, nil, current, routeModel)
 		upstreamURL := "https://chatgpt.com/backend-api/codex/alpha/search"
 		requestBody := upstreamRequestBody
 		// API-key Alpha Search reuses normal credential-aware model resolution so

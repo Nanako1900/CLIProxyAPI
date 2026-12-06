@@ -445,7 +445,7 @@ func (h *Handler) executeQuotaProbe(c *gin.Context, auth *coreauth.Auth, probe m
 	}
 
 	provider := detectAPICallProvider(req.URL, auth)
-	applyAPICallProviderHeaders(req, provider, h.cfg, auth)
+	applyAPICallProviderHeaders(req, provider, h.configSnapshot(), auth)
 
 	resolvedProxy, errProxy := h.resolveAPICallProxyURL(auth, "")
 	if errProxy != nil {

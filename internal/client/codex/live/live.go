@@ -329,6 +329,7 @@ func (h *Handler) Handle(c *gin.Context) {
 		if errRequest != nil {
 			return nil, errRequest
 		}
+		helps.ReconcileCodexTurnMetadataHeaders(req.Header, c.Request.Header)
 		authType, authValue := current.AccountInfo()
 		helps.RecordAPIRequest(ctx, runtimeConfig, helps.UpstreamRequestLog{
 			URL:       upstreamCallURL,

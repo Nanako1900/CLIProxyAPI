@@ -17,6 +17,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -210,7 +211,23 @@ func DoSIWCBind(cfg *config.Config, target string, options *LoginOptions) {
 		}
 	}()
 
-	authSvc := codex.NewCodexAuth(cfg)
+	accountProxyURL := strings.TrimSpace(ojson.GetBytes(credentialBytes, "proxy_url").Str)
+	if accountProxyURL != "" {
+		if _, errProxy := proxyutil.Parse(accountProxyURL); errProxy != nil {
+			log.Errorf("siwc-bind: invalid credential proxy_url %q: %v", proxyutil.Redact(accountProxyURL), errProxy)
+			return
+		}
+	}
+	authSvc := codex.NewCodexAuthWithProxyURL(cfg, accountProxyURL)
+	if credHeaders := ojson.GetBytes(credentialBytes, "headers"); credHeaders.IsObject() {
+		credHeaders.ForEach(func(k, v ojson.Result) bool {
+			if strings.EqualFold(strings.TrimSpace(k.String()), "user-agent") && v.Type == ojson.String {
+				authSvc.SetUserAgent(v.String())
+				return false
+			}
+			return true
+		})
+	}
 	authURL, errURL := authSvc.GenerateSIWCAuthURL(state, nonce, deviceID, redirectURI, pkceCodes)
 	if savedClientID != "" {
 		authURL, errURL = authSvc.GenerateSIWCReauthURL(savedClientID, state, nonce, deviceID, redirectURI, pkceCodes)

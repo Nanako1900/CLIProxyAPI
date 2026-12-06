@@ -610,9 +610,13 @@ func applyAuthFileHeadersPatch(auth *coreauth.Auth, value any) {
 		if name == "" {
 			continue
 		}
+		for existingKey := range nextHeaders {
+			if strings.EqualFold(existingKey, name) {
+				delete(nextHeaders, existingKey)
+			}
+		}
 		val := strings.TrimSpace(value)
 		if val == "" {
-			delete(nextHeaders, name)
 			continue
 		}
 		nextHeaders[name] = val

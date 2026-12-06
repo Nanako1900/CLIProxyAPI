@@ -315,8 +315,8 @@ func TestConvertGeminiRequestToCodex_DeterministicCallIDs(t *testing.T) {
 		t.Fatalf("expected deterministic output across multiple conversions, got different outputs:\nout1=%s\nout2=%s", string(out1), string(out2))
 	}
 
-	wantID1 := "call_gemini_0000000000000001"
-	wantID2 := "call_gemini_0000000000000002"
+	wantID1 := "call_0000000000000001"
+	wantID2 := "call_0000000000000002"
 
 	gotCall1 := ojson.GetBytesNoCopy(out1, "input.0.call_id").String()
 	gotResp1 := ojson.GetBytesNoCopy(out1, "input.1.call_id").String()

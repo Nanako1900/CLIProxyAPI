@@ -387,7 +387,9 @@ func cloneIsolatedRefreshTransport(base http.RoundTripper, activeConn *atomic.Po
 	}
 	cloned := baseTransport.Clone()
 	// Refresh requests must not reuse stale idle connections from the shared pool.
-	cloned.DisableKeepAlives = true
+	// Use MaxIdleConnsPerHost: -1 instead of DisableKeepAlives: true so Go does not
+	// inject an unnatural "Connection: close" header on HTTP/1.1 wire requests.
+	cloned.MaxIdleConnsPerHost = -1
 
 	// Preserve custom TLS dialers and HTTP/2-only configs verbatim: wrapping a custom
 	// *tls.Conn breaks net/http's ALPN type assertion and counts plaintext rather than
@@ -503,6 +505,9 @@ func (o *CodexAuth) doRefreshRequest(req *http.Request) (*http.Response, error) 
 	var client http.Client
 	if o != nil && o.httpClient != nil {
 		client = *o.httpClient
+	}
+	if rt := o.effectiveOAuthTransport(); rt != nil {
+		client.Transport = rt
 	}
 	if isolated, okIsolated := cloneIsolatedRefreshTransport(client.Transport, &activeConn); okIsolated {
 		client.Transport = isolated

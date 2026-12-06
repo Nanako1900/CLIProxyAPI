@@ -193,6 +193,9 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 		return nil, errBind
 	}
 	recordAPIWebsocketHandshake(ctx, e.cfg, respHS)
+	if respHS != nil {
+		helps.RecordCodexTurnStateOwner(respHS.Header.Get("X-Codex-Turn-State"), authID)
+	}
 	reporter.StartResponseTTFT()
 
 	if sess == nil {
@@ -285,6 +288,9 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				AuthValue: authValue,
 			})
 			recordAPIWebsocketHandshake(ctx, e.cfg, respHSRetry)
+			if respHSRetry != nil {
+				helps.RecordCodexTurnStateOwner(respHSRetry.Header.Get("X-Codex-Turn-State"), authID)
+			}
 			reporter.StartResponseTTFT()
 			prepared.sessionReceipt = sess.sessionInstructions.Sent(conn, prepared.sessionInstructions)
 			cliproxyexecutor.MarkUpstreamAttempt(ctx)
@@ -965,7 +971,7 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Contex
 	// Do not let a built-in empty default become caller-provided on the next turn.
 	hadUnconfiguredInstructions := doc.Get("instructions").Exists()
 	if !useSIWC {
-		normalizeCodexInstructionsDoc(doc, preserveNativeOutput)
+		normalizeCodexInstructionsDoc(doc, preserveNativeOutput || skipCodexEmptyInstructions(req.Payload, opts))
 		if e.cfg == nil || e.cfg.DisableImageGeneration == config.DisableImageGenerationOff {
 			checkModel := req.Model
 			if strings.TrimSpace(checkModel) == "" {
@@ -1015,6 +1021,9 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Contex
 	if errSession != nil {
 		return nil, errSession
 	}
+	if !useSIWC || cliproxyexecutor.FailoverAttempt(ctx) > 0 {
+		helps.ScrubCodexCorrelationForAuth(ctx, nil, doc, auth, "")
+	}
 	helps.FinalizePayloadDoc(ctx, doc)
 	body = doc.Bytes()
 	if errMarker := helps.ValidateCodexSessionInstructionMarker(body, from); errMarker != nil {
@@ -1026,9 +1035,12 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Contex
 	upstreamModel := strings.TrimSpace(doc.Get("model").String())
 	wsHeaders = applyCodexWebsocketHeaders(ctx, wsHeaders, auth, apiKey, e.cfg, preserveNativeOutput, opts.Headers)
 	applyCodexRoutingHint(ctx, wsHeaders, auth, upstreamModel, body, opts.Headers)
-	applyModelHeaderOverrides(wsHeaders, upstreamModel)
-	helps.ApplyCodexUALabWebsocketHeadersForAuth(wsHeaders, e.cfg, auth)
-	helps.ReconcileCodexTurnMetadataHeaders(wsHeaders, opts.Headers)
+	if !useSIWC {
+		applyModelHeaderOverrides(wsHeaders, upstreamModel)
+		helps.ApplyCodexUALabWebsocketHeadersForAuth(wsHeaders, e.cfg, auth)
+		helps.ReconcileCodexTurnMetadataHeaders(wsHeaders, opts.Headers)
+		helps.ScrubCodexCorrelationForAuth(ctx, wsHeaders, nil, auth, upstreamModel)
+	}
 	if errValidate := helps.ValidateCodexHostedImageGenerationDoc(doc, wsHeaders, e.cfg, !useSIWC && !codexAuthUsesAPIKey(auth)); errValidate != nil {
 		return nil, errValidate
 	}

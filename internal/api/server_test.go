@@ -942,8 +942,9 @@ func TestCodexAlphaSearchForwardsRequest(t *testing.T) {
 	if got := executor.request.Header.Get("Chatgpt-Account-Id"); got != "account-123" {
 		t.Fatalf("Chatgpt-Account-Id = %q", got)
 	}
-	if got := executor.request.Header.Get("Session_id"); got != "session-123" {
-		t.Fatalf("Session_id = %q", got)
+	wantSession := runtimehelps.ScopeCodexUUIDForAuth(credential.ID, "session-123")
+	if got := executor.request.Header.Get("Session_id"); got != wantSession {
+		t.Fatalf("Session_id = %q, want %q", got, wantSession)
 	}
 	if got := rr.Header().Get("Content-Type"); got != "application/json" {
 		t.Fatalf("response Content-Type = %q", got)

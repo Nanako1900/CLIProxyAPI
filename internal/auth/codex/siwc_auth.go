@@ -147,7 +147,7 @@ func (o *CodexAuth) requestSIWCToken(ctx context.Context, form url.Values, clien
 	o.applyOAuthUserAgent(req)
 
 	stage = "transport"
-	request := o.httpClient.Do
+	request := o.doOAuthRequest
 	if form.Get("grant_type") == "refresh_token" {
 		request = o.doRefreshRequest
 	}

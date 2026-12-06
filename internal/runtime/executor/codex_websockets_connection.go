@@ -34,7 +34,13 @@ const (
 
 func (e *CodexWebsocketsExecutor) dialCodexWebsocket(ctx context.Context, auth *cliproxyauth.Auth, wsURL string, headers http.Header) (*websocket.Conn, *websocketConnectionCloser, *http.Response, error) {
 	dialer := newCodexWebsocketDialer(ctx, e.cfg, auth)
-	dialer.HandshakeTimeout = codexResponsesWebsocketHandshakeTO
+	handshakeTimeout := codexResponsesWebsocketHandshakeTO
+	if e.cfg != nil {
+		if configured := e.cfg.TLSHandshakeTimeout(); configured > 0 {
+			handshakeTimeout = configured
+		}
+	}
+	dialer.HandshakeTimeout = handshakeTimeout
 	dialer.EnableCompression = true
 	if ctx == nil {
 		ctx = context.Background()

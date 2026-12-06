@@ -151,6 +151,7 @@ func (h *Handler) HandleHangup(c *gin.Context) {
 		if errRequest != nil {
 			return nil, errRequest
 		}
+		helps.ReconcileCodexTurnMetadataHeaders(request.Header, c.Request.Header)
 		authType, authValue := current.AccountInfo()
 		helps.RecordAPIRequest(ctx, runtimeConfig, helps.UpstreamRequestLog{
 			URL:       upstreamURL,

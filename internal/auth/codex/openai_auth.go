@@ -35,10 +35,13 @@ const (
 // It manages the HTTP client and provides methods for generating authorization URLs,
 // exchanging authorization codes for tokens, and refreshing access tokens.
 type CodexAuth struct {
-	httpClient        *http.Client
-	siwcAgentNameHint string
-	userAgent         string
-	refreshJournal    RefreshJournal
+	httpClient              *http.Client
+	defaultTransport        *http.Transport
+	initialDefaultTransport *http.Transport
+	oauthRoundTripper       http.RoundTripper
+	siwcAgentNameHint       string
+	userAgent               string
+	refreshJournal          RefreshJournal
 }
 
 type failingRoundTripper struct {
@@ -73,27 +76,87 @@ func NewCodexAuthWithProxyURL(cfg *config.Config, proxyURL string) *CodexAuth {
 		}
 	}
 	httpClient := &http.Client{}
+	initialDefTr, _ := http.DefaultTransport.(*http.Transport)
+	var defaultTr *http.Transport
+	var oauthRT http.RoundTripper
 	if effectiveProxyURL != "" {
 		transport, _, errBuild := proxyutil.BuildHTTPTransport(effectiveProxyURL)
 		if errBuild != nil {
 			log.Errorf("codex oauth: invalid proxy %q: %v", proxyutil.Redact(effectiveProxyURL), errBuild)
-			httpClient.Transport = failingRoundTripper{err: fmt.Errorf("codex oauth: invalid proxy %q: %w", proxyutil.Redact(effectiveProxyURL), errBuild)}
+			failRT := failingRoundTripper{err: fmt.Errorf("codex oauth: invalid proxy %q: %w", proxyutil.Redact(effectiveProxyURL), errBuild)}
+			httpClient.Transport = failRT
+			oauthRT = failRT
 		} else {
-			httpClient.Transport = configureCodexOAuthTransport(transport)
+			fallbackRT := configureCodexOAuthTransport(transport)
+			httpClient.Transport = fallbackRT
+			defaultTr, _ = fallbackRT.(*http.Transport)
+			if initialDefTr == nil || !hasCustomTLSConfig(initialDefTr.TLSClientConfig) {
+				oauthRT = newCodexOAuthRustlsRoundTripper(effectiveProxyURL, fallbackRT)
+			}
 		}
 	} else {
-		httpClient.Transport = configureCodexOAuthTransport(nil)
+		fallbackRT := configureCodexOAuthTransport(nil)
+		httpClient.Transport = fallbackRT
+		defaultTr, _ = fallbackRT.(*http.Transport)
+		if initialDefTr != nil && !hasCustomTLSConfig(initialDefTr.TLSClientConfig) {
+			oauthRT = newCodexOAuthRustlsRoundTripper("", fallbackRT)
+		}
 	}
 	var journal RefreshJournal
 	if cfg != nil && strings.TrimSpace(cfg.AuthDir) != "" {
 		journal = &FileRefreshJournal{Dir: cfg.AuthDir}
 	}
 	return &CodexAuth{
-		httpClient:        httpClient,
-		siwcAgentNameHint: agentNameHint,
-		userAgent:         userAgent,
-		refreshJournal:    journal,
+		httpClient:              httpClient,
+		defaultTransport:        defaultTr,
+		initialDefaultTransport: initialDefTr,
+		oauthRoundTripper:       oauthRT,
+		siwcAgentNameHint:       agentNameHint,
+		userAgent:               userAgent,
+		refreshJournal:          journal,
 	}
+}
+
+// effectiveOAuthTransport returns the rustls+H2 proxy-tunneling transport for
+// real production OAuth/SIWC requests while honoring test-injected transports
+// on o.httpClient or http.DefaultTransport without comparing uncomparable
+// RoundTripper interface values.
+func (o *CodexAuth) effectiveOAuthTransport() http.RoundTripper {
+	if o == nil {
+		return nil
+	}
+	if o.httpClient != nil && o.httpClient.Transport != nil {
+		if o.defaultTransport == nil {
+			return o.httpClient.Transport
+		}
+		if tr, ok := o.httpClient.Transport.(*http.Transport); !ok || tr != o.defaultTransport {
+			return o.httpClient.Transport
+		}
+	}
+	if o.oauthRoundTripper != nil {
+		// If a test replaced http.DefaultTransport after NewCodexAuth(nil), honor it.
+		if o.initialDefaultTransport != nil {
+			if curDef, ok := http.DefaultTransport.(*http.Transport); !ok || curDef != o.initialDefaultTransport {
+				return http.DefaultTransport
+			}
+		}
+		return o.oauthRoundTripper
+	}
+	if o.httpClient != nil {
+		return o.httpClient.Transport
+	}
+	return nil
+}
+
+func (o *CodexAuth) doOAuthRequest(req *http.Request) (*http.Response, error) {
+	var client http.Client
+	if o != nil && o.httpClient != nil {
+		client = *o.httpClient
+	}
+	if rt := o.effectiveOAuthTransport(); rt != nil {
+		client.Transport = rt
+	}
+	return client.Do(req)
 }
 
 // SetUserAgent overrides the User-Agent sent on Codex OAuth2 / SIWC token
@@ -184,7 +247,7 @@ func (o *CodexAuth) ExchangeCodeForTokensWithRedirect(ctx context.Context, code,
 	req.Header.Set("Accept", "application/json")
 	o.applyOAuthUserAgent(req)
 
-	resp, err := o.httpClient.Do(req)
+	resp, err := o.doOAuthRequest(req)
 	if err != nil {
 		return nil, fmt.Errorf("token exchange request failed: %w", err)
 	}

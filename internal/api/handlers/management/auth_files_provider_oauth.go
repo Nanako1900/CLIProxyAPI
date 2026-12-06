@@ -25,6 +25,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -266,8 +267,18 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 
 	sessionProxyURL := oauthSessionProxyURLFromContext(c)
 	cfg := h.oauthConfigWithProxy(sessionProxyURL)
+	sessionTarget, hasSessionTarget := oauthSessionTargetFromContext(c)
 	// Initialize Codex auth service
 	openaiAuth := newCodexOAuthService(cfg)
+	if hasSessionTarget && h.authManager != nil && strings.TrimSpace(sessionTarget.AuthID) != "" {
+		if targetAuth, ok := h.authManager.GetByID(sessionTarget.AuthID); ok && targetAuth != nil {
+			if uaSetter, okSetter := openaiAuth.(interface{ SetUserAgent(string) }); okSetter {
+				if ua := helps.ResolveCodexUserAgentForAuth(cfg, targetAuth); ua != "" {
+					uaSetter.SetUserAgent(ua)
+				}
+			}
+		}
+	}
 
 	// Generate authorization URL
 	authURL, err := openaiAuth.GenerateAuthURL(state, pkceCodes)
@@ -278,7 +289,6 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 	}
 
 	RegisterOAuthSessionWithProxy(state, "codex", sessionProxyURL)
-	sessionTarget, hasSessionTarget := oauthSessionTargetFromContext(c)
 	if hasSessionTarget {
 		SetOAuthSessionTarget(state, sessionTarget)
 	}

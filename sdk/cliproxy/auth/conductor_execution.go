@@ -1457,6 +1457,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				})
 			}
 			execCtx = refreshExecCtx(withUpstreamAttemptProvider(syncMetadataSessionToContext(execCtx, execOpts.Metadata), provider))
+			if len(tried) > 1 {
+				execCtx = cliproxyexecutor.WithFailoverAttempt(execCtx, len(tried)-1)
+			}
 			executionSeq := m.nextExecutionSeq()
 			startExec := time.Now()
 			var preRefreshExecErr error
@@ -1478,6 +1481,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					didRefreshOnUnauthorized = true
 					execCtx = refreshExecCtx(withUpstreamAttemptProvider(m.newUpstreamAttemptContext(execCtx), provider))
 					execCtx = syncMetadataSessionToContext(execCtx, execOpts.Metadata)
+					if failoverCount := max(len(tried), len(attempted)) - 1; failoverCount > 0 {
+						execCtx = cliproxyexecutor.WithFailoverAttempt(execCtx, failoverCount)
+					}
 					executionSeq = m.nextExecutionSeq()
 					startRetry := time.Now()
 					resp, errExec = m.executeInPool(execCtx, executor, auth, execReq, execOpts)
@@ -1789,6 +1795,9 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 					didRefreshOnUnauthorized = true
 					execCtx = refreshExecCtx(m.newUpstreamAttemptContext(execCtx))
 					execCtx = syncMetadataSessionToContext(execCtx, execOpts.Metadata)
+					if failoverCount := max(len(tried), len(attempted)) - 1; failoverCount > 0 {
+						execCtx = cliproxyexecutor.WithFailoverAttempt(execCtx, failoverCount)
+					}
 					executionSeq = m.nextExecutionSeq()
 					startRetry := time.Now()
 					resp, errExec = m.countInPool(execCtx, executor, auth, execReq, execOpts)
@@ -2271,6 +2280,9 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 		}
 		execOpts.Metadata = ensureCanonicalSessionMetadata(execOpts.Metadata, execOpts.Headers, payload)
 		execCtx = syncMetadataSessionToContext(execCtx, execOpts.Metadata)
+		if failoverCount := max(len(tried), len(attempted)) - 1; failoverCount > 0 {
+			execCtx = cliproxyexecutor.WithFailoverAttempt(execCtx, failoverCount)
+		}
 		if homeMode && len(models) > 1 {
 			models = models[:1]
 			pooled = false

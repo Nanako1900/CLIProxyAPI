@@ -110,7 +110,7 @@ func (h *Handler) HandleDirectWebsocket(c *gin.Context) {
 		}
 		authType, authValue := current.AccountInfo()
 		helpersConfig := h.currentConfig()
-		sanitizeCodexRealtimeWebsocketHeaders(request.Header, helpersConfig, current)
+		sanitizeCodexRealtimeWebsocketHeaders(request.Header, helpersConfig, current, c.Request.Header)
 		helps.RecordAPIWebsocketRequest(ctx, helpersConfig, helps.UpstreamRequestLog{
 			URL:       upstreamURL,
 			Method:    "WEBSOCKET",

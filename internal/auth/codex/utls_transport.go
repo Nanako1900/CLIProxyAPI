@@ -4,7 +4,9 @@ import (
 	"context"
 	stdtls "crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -13,6 +15,8 @@ import (
 	"time"
 
 	utlstls "github.com/refraction-networking/utls"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/httpwire"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/net/proxy"
@@ -171,7 +175,7 @@ func NewCodexWebsocketDialFuncs(
 				_ = conn.Close()
 				return nil, fmt.Errorf("codex websocket tls: handshake upstream: %w", errTLS)
 			}
-			return uconn, nil
+			return wrapCodexWebsocketOrderedConn(uconn), nil
 		}
 		tlsConn := stdtls.Client(conn, &stdtls.Config{
 			ServerName: host,
@@ -183,7 +187,7 @@ func NewCodexWebsocketDialFuncs(
 			_ = conn.Close()
 			return nil, fmt.Errorf("codex websocket tls: handshake upstream: %w", errTLS)
 		}
-		return tlsConn, nil
+		return wrapCodexWebsocketOrderedConn(tlsConn), nil
 	}
 	return tcpDial, tlsDial
 }
@@ -197,8 +201,16 @@ func codexWebsocketTCPDialer(proxyURL string) func(ctx context.Context, network,
 	if trimmed == "" {
 		return func(ctx context.Context, network, addr string) (net.Conn, error) {
 			probeURL := &url.URL{Scheme: "https", Host: addr}
-			if pURL, errEnv := http.ProxyFromEnvironment(&http.Request{URL: probeURL}); errEnv == nil && pURL != nil {
-				if proxyDialer, mode, errBuild := proxyutil.BuildDialer(pURL.String()); errBuild == nil && mode != proxyutil.ModeInherit && proxyDialer != nil {
+			pURL, errEnv := http.ProxyFromEnvironment(&http.Request{URL: probeURL})
+			if errEnv != nil {
+				return nil, fmt.Errorf("codex proxy env: %w", errEnv)
+			}
+			if pURL != nil {
+				proxyDialer, mode, errBuild := proxyutil.BuildDialer(pURL.String())
+				if errBuild != nil {
+					return nil, fmt.Errorf("codex proxy env %q: %w", proxyutil.Redact(pURL.String()), errBuild)
+				}
+				if mode != proxyutil.ModeInherit && proxyDialer != nil {
 					return dialWithProxyDialer(ctx, proxyDialer, network, addr)
 				}
 			}
@@ -300,4 +312,178 @@ func hasCustomTLSConfig(cfg *stdtls.Config) bool {
 		len(cfg.Certificates) > 0 ||
 		cfg.VerifyPeerCertificate != nil ||
 		cfg.VerifyConnection != nil
+}
+
+// codexOAuthRustlsRoundTripper executes Codex OAuth, SIWC, and Device-Auth
+// HTTPS requests to protected OpenAI hosts through a connection-layer proxy
+// dialer (http://, https://, socks5://, socks5h://, direct, or fail-closed env
+// proxy), followed by native Codex rustls uTLS and wire-accurate HTTP/2 inside
+// the tunnel. This prevents Go net/http.Transport from bypassing DialTLSContext
+// and leaking bare Go crypto/tls behind HTTP/HTTPS proxies.
+type codexOAuthRustlsRoundTripper struct {
+	tcpDial  func(ctx context.Context, network, addr string) (net.Conn, error)
+	roots    *x509.CertPool
+	fallback http.RoundTripper
+}
+
+func newCodexOAuthRustlsRoundTripper(proxyURL string, fallback http.RoundTripper) *codexOAuthRustlsRoundTripper {
+	return &codexOAuthRustlsRoundTripper{
+		tcpDial:  codexWebsocketTCPDialer(proxyURL),
+		fallback: fallback,
+	}
+}
+
+func (t *codexOAuthRustlsRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil || req.URL == nil {
+		return nil, errors.New("codex oauth: nil request or URL")
+	}
+	if !strings.EqualFold(req.URL.Scheme, "https") || !IsCodexProtectedHost(req.URL.Hostname()) {
+		if t.fallback != nil {
+			return t.fallback.RoundTrip(req)
+		}
+		return http.DefaultTransport.RoundTrip(req)
+	}
+
+	ctx := req.Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	hostname := req.URL.Hostname()
+	port := req.URL.Port()
+	if port == "" {
+		port = "443"
+	}
+	addr := net.JoinHostPort(hostname, port)
+
+	trace := httptrace.ContextClientTrace(ctx)
+	if trace != nil && trace.GetConn != nil {
+		trace.GetConn(addr)
+	}
+	rawConn, errDial := t.tcpDial(ctx, "tcp", addr)
+	if errDial != nil {
+		return nil, fmt.Errorf("codex oauth tls: dial upstream: %w", errDial)
+	}
+
+	uconn, errTLS := DialCodexRustlsTLS(ctx, rawConn, hostname, []string{"h2", "http/1.1"}, t.roots)
+	if errTLS != nil {
+		_ = rawConn.Close()
+		return nil, fmt.Errorf("codex oauth tls: handshake upstream: %w", errTLS)
+	}
+	if trace != nil && trace.GotConn != nil {
+		trace.GotConn(httptrace.GotConnInfo{Conn: uconn, Reused: false})
+	}
+
+	switch proto := uconn.ConnectionState().NegotiatedProtocol; proto {
+	case "h2":
+		return RoundTripCodexH2(req, uconn, rawConn, nil)
+	case "", "http/1.1":
+		tr := &http.Transport{
+			MaxIdleConnsPerHost: -1,
+			ForceAttemptHTTP2:   false,
+			DisableCompression:  true,
+			TLSNextProto:        make(map[string]func(string, *stdtls.Conn) http.RoundTripper),
+			DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
+				return uconn, nil
+			},
+		}
+		resp, errRT := tr.RoundTrip(req)
+		tr.CloseIdleConnections()
+		if errRT != nil {
+			closeCodexConns(uconn, rawConn)
+			return nil, errRT
+		}
+		if resp == nil {
+			closeCodexConns(uconn, rawConn)
+			return nil, errors.New("codex oauth: upstream returned empty response")
+		}
+		if resp.Body == nil {
+			resp.Body = http.NoBody
+		}
+		resp.Body = &codexCloseConnBody{
+			ReadCloser: resp.Body,
+			tlsConn:    uconn,
+			rawConn:    rawConn,
+		}
+		return resp, nil
+	default:
+		closeCodexConns(uconn, rawConn)
+		return nil, fmt.Errorf("codex oauth: unsupported negotiated protocol %q", proto)
+	}
+}
+
+type codexCloseConnBody struct {
+	io.ReadCloser
+	tlsConn net.Conn
+	rawConn net.Conn
+}
+
+func (b *codexCloseConnBody) Close() error {
+	errBody := b.ReadCloser.Close()
+	closeCodexConns(b.tlsConn, b.rawConn)
+	return errBody
+}
+
+// NewCodexOAuthHTTPClient returns an isolated HTTP client that uses native
+// Codex rustls uTLS + wire-accurate HTTP/2 across all proxy modes (including
+// HTTP/HTTPS/SOCKS5/direct/env) and fails closed on invalid proxy settings.
+func NewCodexOAuthHTTPClient(cfg *config.Config, proxyURL string) (*http.Client, error) {
+	effectiveProxy := strings.TrimSpace(proxyURL)
+	if effectiveProxy == "" && cfg != nil {
+		effectiveProxy = strings.TrimSpace(cfg.ProxyURL)
+	}
+	if effectiveProxy != "" {
+		if _, errParse := proxyutil.Parse(effectiveProxy); errParse != nil {
+			return nil, fmt.Errorf("codex oauth: invalid proxy %q: %w", proxyutil.Redact(effectiveProxy), errParse)
+		}
+	}
+	var fallback http.RoundTripper
+	if effectiveProxy != "" {
+		tr, _, errBuild := proxyutil.BuildHTTPTransport(effectiveProxy)
+		if errBuild != nil {
+			return nil, fmt.Errorf("codex oauth: invalid proxy %q: %w", proxyutil.Redact(effectiveProxy), errBuild)
+		}
+		fallback = configureCodexOAuthTransport(tr)
+	} else {
+		fallback = configureCodexOAuthTransport(nil)
+	}
+	return &http.Client{
+		Transport: newCodexOAuthRustlsRoundTripper(effectiveProxy, fallback),
+	}, nil
+}
+
+// codexWebsocketHeaderOrder orders HTTP/1.1 WebSocket Upgrade headers to match
+// native Rust tokio-tungstenite (RFC 6455 upgrade block first, then lowercase
+// Codex headers) instead of Go net/http's Host -> User-Agent -> ASCII sort.
+var codexWebsocketHeaderOrder = []string{
+	"Host",
+	"Connection",
+	"Upgrade",
+	"Sec-WebSocket-Version",
+	"Sec-WebSocket-Key",
+	"Sec-WebSocket-Extensions",
+	"Sec-WebSocket-Protocol",
+	"openai-beta",
+	"openai-alpha",
+	"chatgpt-account-id",
+	"authorization",
+	"originator",
+	"user-agent",
+	"session-id",
+	"session_id",
+	"thread-id",
+	"x-session-id",
+	"x-codex-window-id",
+	"x-codex-beta-features",
+	"x-codex-turn-state",
+	"x-codex-turn-metadata",
+	"x-codex-routing-hint",
+	"x-client-request-id",
+	"x-responsesapi-include-timing-metrics",
+	"x-openai-internal-codex-responses-lite",
+}
+
+func wrapCodexWebsocketOrderedConn(conn net.Conn) net.Conn {
+	return httpwire.NewSingleRequestOrderedConn(conn, func(_, _ string) []string {
+		return codexWebsocketHeaderOrder
+	})
 }

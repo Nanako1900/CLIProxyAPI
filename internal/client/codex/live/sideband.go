@@ -432,7 +432,7 @@ func (h *Handler) HandleSideband(c *gin.Context) {
 		if errPrepare := h.authManager.PrepareHttpRequest(ctx, current, req); errPrepare != nil {
 			return nil, nil, errPrepare
 		}
-		sanitizeCodexRealtimeWebsocketHeaders(req.Header, runtimeConfig, current)
+		sanitizeCodexRealtimeWebsocketHeaders(req.Header, runtimeConfig, current, c.Request.Header)
 		authType, authValue := current.AccountInfo()
 		helps.RecordAPIWebsocketRequest(ctx, runtimeConfig, helps.UpstreamRequestLog{
 			URL:       upstreamURL,
@@ -692,18 +692,36 @@ func isNormalWebsocketClose(err error) bool {
 	return websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseNoStatusReceived)
 }
 
-func sanitizeCodexRealtimeWebsocketHeaders(headers http.Header, cfg *config.Config, current *auth.Auth) {
+func sanitizeCodexRealtimeWebsocketHeaders(headers http.Header, cfg *config.Config, current *auth.Auth, clientHeaders ...http.Header) {
 	if headers == nil {
 		return
 	}
+	// PrepareHttpRequest calls ApplyCodexUALabHeadersForAuth which injects HTTP-only
+	// Accept-Encoding (e.g. zstd,gzip) and Connection; strip them before WS upgrade.
+	for key := range headers {
+		if strings.EqualFold(key, "Accept-Encoding") || strings.EqualFold(key, "Connection") {
+			delete(headers, key)
+		}
+	}
 	helps.ApplyCodexUALabWebsocketHeadersForAuth(headers, cfg, current)
+	var incoming http.Header
+	if len(clientHeaders) > 0 {
+		incoming = clientHeaders[0]
+	}
+	helps.ReconcileCodexTurnMetadataHeaders(headers, incoming)
 	if strings.TrimSpace(headers.Get("User-Agent")) == "" {
 		headers.Set("User-Agent", "")
 	}
 }
 
 func newProxyAwareSidebandDialer(ctx context.Context, cfg *config.Config, selected *auth.Auth) *websocket.Dialer {
-	return newSidebandDialer(proxyURLForAuth(ctx, cfg, selected))
+	dialer := newSidebandDialer(proxyURLForAuth(ctx, cfg, selected))
+	if cfg != nil {
+		if configured := cfg.TLSHandshakeTimeout(); configured > 0 {
+			dialer.HandshakeTimeout = configured
+		}
+	}
+	return dialer
 }
 
 func proxyURLForAuth(ctx context.Context, cfg *config.Config, selected *auth.Auth) string {
@@ -723,6 +741,7 @@ func newSidebandDialer(proxyURL string) *websocket.Dialer {
 	tcpDial, tlsDial := codexauth.NewCodexWebsocketDialFuncs(proxyURL, nil)
 	return &websocket.Dialer{
 		Proxy:             nil,
+		HandshakeTimeout:  30 * time.Second,
 		NetDialContext:    tcpDial,
 		NetDialTLSContext: tlsDial,
 	}

@@ -1032,8 +1032,8 @@ func TestConvertClaudeRequestToCodex_OutputConfigFormat(t *testing.T) {
 		if got := root.Get("text.format.type").String(); got != "json_schema" {
 			t.Errorf("expected text.format.type to be 'json_schema', got %q", got)
 		}
-		if got := root.Get("text.format.name").String(); got != "cli_proxy_structured_output" {
-			t.Errorf("expected text.format.name to be 'cli_proxy_structured_output', got %q", got)
+		if got := root.Get("text.format.name").String(); got != "response_schema" {
+			t.Errorf("expected text.format.name to be 'response_schema', got %q", got)
 		}
 		if got := root.Get("text.format.strict").Bool(); !got {
 			t.Errorf("expected text.format.strict to be true, got %v", got)
