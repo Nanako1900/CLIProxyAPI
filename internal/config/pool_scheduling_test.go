@@ -20,11 +20,14 @@ func TestPoolPolicyRateLimitAndRulePresetValidation(t *testing.T) {
 
 	validGuard := base()
 	validGuard.RulePreset = PoolRulePresetGPTRPMGuard
-	validGuard.RateLimit = PoolRateLimitPolicy{PerAccountRPM: 8, MaxQueued: 64, MaxWait: "15s"}
+	validGuard.RateLimit = PoolRateLimitPolicy{PerAccountRPM: 8, Burst: 2, MaxQueued: 64, MaxWait: "15s", AffinityWait: "3s"}
 	if err := validGuard.Validate(); err != nil {
 		t.Fatalf("expected gpt-rpm-guard policy to validate: %v", err)
 	}
-	if !validGuard.RateLimit.Enabled() || validGuard.RateLimit.EffectiveMaxWait().Seconds() != 15 {
+	if !validGuard.RateLimit.Enabled() ||
+		validGuard.RateLimit.EffectiveBurst() != 2 ||
+		validGuard.RateLimit.EffectiveMaxWait().Seconds() != 15 ||
+		validGuard.RateLimit.EffectiveAffinityWait().Seconds() != 3 {
 		t.Fatalf("unexpected rate limit helpers: %+v", validGuard.RateLimit)
 	}
 
@@ -56,6 +59,30 @@ func TestPoolPolicyRateLimitAndRulePresetValidation(t *testing.T) {
 		},
 		"max-wait exceeds 5m": func(p *PoolPolicy) {
 			p.RateLimit.MaxWait = "6m"
+		},
+		"negative burst": func(p *PoolPolicy) {
+			p.RateLimit.PerAccountRPM = 8
+			p.RateLimit.Burst = -1
+		},
+		"burst exceeds per-account rpm": func(p *PoolPolicy) {
+			p.RateLimit.PerAccountRPM = 8
+			p.RateLimit.Burst = 9
+		},
+		"burst without per-account rpm": func(p *PoolPolicy) {
+			p.RateLimit.PerAccountRPM = 0
+			p.RateLimit.Burst = 2
+		},
+		"invalid affinity-wait duration": func(p *PoolPolicy) {
+			p.RateLimit.PerAccountRPM = 8
+			p.RateLimit.AffinityWait = "invalid"
+		},
+		"negative affinity-wait": func(p *PoolPolicy) {
+			p.RateLimit.PerAccountRPM = 8
+			p.RateLimit.AffinityWait = "-1s"
+		},
+		"affinity-wait exceeds 30s": func(p *PoolPolicy) {
+			p.RateLimit.PerAccountRPM = 8
+			p.RateLimit.AffinityWait = "31s"
 		},
 	}
 

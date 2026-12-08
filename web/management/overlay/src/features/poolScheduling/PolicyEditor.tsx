@@ -44,8 +44,10 @@ export function PolicyEditor({
   const rulePreset = effectiveRulePreset(policy);
   const rateLimit: PoolRateLimit = policy['rate-limit'] ?? {
     'per-account-rpm': 0,
+    burst: 0,
     'max-queued': 0,
     'max-wait': '0s',
+    'affinity-wait': '0s',
   };
   const showRateLimit = rulePreset === 'gpt-rpm-guard' || rateLimit['per-account-rpm'] > 0;
   const hasAdvancedError = Object.keys(fieldErrors).some((key) =>
@@ -58,11 +60,18 @@ export function PolicyEditor({
   const updateRateLimit = (patch: Partial<PoolRateLimit>) => {
     const next: PoolRateLimit = {
       'per-account-rpm': rateLimit['per-account-rpm'],
+      ...(rateLimit.burst !== undefined ? { burst: rateLimit.burst } : {}),
       'max-queued': rateLimit['max-queued'],
       ...(rateLimit['max-wait'] ? { 'max-wait': rateLimit['max-wait'] } : {}),
+      ...(rateLimit['affinity-wait'] ? { 'affinity-wait': rateLimit['affinity-wait'] } : {}),
       ...patch,
     };
+    if (next['per-account-rpm'] > 0 && next.burst !== undefined && next.burst > next['per-account-rpm']) {
+      next.burst = next['per-account-rpm'];
+    }
+    if (next.burst === 0) delete next.burst;
     if (next['max-wait'] === '') delete next['max-wait'];
+    if (next['affinity-wait'] === '') delete next['affinity-wait'];
     onChange({ ...policy, 'rate-limit': next });
   };
   const field = (
@@ -159,6 +168,14 @@ export function PolicyEditor({
               'rate-limit.per-account-rpm'
             )}
             {numberField(
+              'rpm_burst',
+              rateLimit.burst ?? 0,
+              Math.max(1, rateLimit['per-account-rpm']),
+              (value) => updateRateLimit({ burst: value }),
+              0,
+              'rate-limit.burst'
+            )}
+            {numberField(
               'rpm_max_queued',
               rateLimit['max-queued'],
               10000,
@@ -172,6 +189,13 @@ export function PolicyEditor({
               disabled={disabled}
               error={errText('rate-limit.max-wait')}
               onChange={(event) => updateRateLimit({ 'max-wait': event.target.value })}
+            />
+            <Input
+              label={t('pool_scheduling.rpm_affinity_wait')}
+              value={rateLimit['affinity-wait'] ?? '0s'}
+              disabled={disabled}
+              error={errText('rate-limit.affinity-wait')}
+              onChange={(event) => updateRateLimit({ 'affinity-wait': event.target.value })}
             />
           </>
         )}
