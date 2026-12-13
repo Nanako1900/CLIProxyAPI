@@ -415,3 +415,198 @@ func TestClaudeExecutor_PreflightNegativeCacheIsolatedAcrossAccountPools(t *test
 		t.Fatalf("calls after pool B attempt = %d, want 2", calls)
 	}
 }
+
+func TestClaudeExecutor_PreflightRejectsInvalidOutputConfigEffortOnAllPaths(t *testing.T) {
+	helps.ResetClaudeThinkingSignatureCacheForTest()
+	defer helps.ResetClaudeThinkingSignatureCacheForTest()
+
+	cases := []struct {
+		name    string
+		model   string
+		payload string
+		want    string
+	}{
+		{
+			name:    "standalone top-level effort minimal without thinking",
+			model:   "claude-opus-4-7",
+			payload: `{"model":"claude-opus-4-7","max_tokens":1024,"output_config":{"effort":"minimal"},"messages":[{"role":"user","content":"hi"}]}`,
+			want:    "output_config.effort: Input should be 'low', 'medium', 'high', 'xhigh' or 'max'",
+		},
+		{
+			name:    "standalone top-level effort uppercase without thinking",
+			model:   "claude-opus-4-7",
+			payload: `{"model":"claude-opus-4-7","max_tokens":1024,"output_config":{"effort":"HIGH"},"messages":[{"role":"user","content":"hi"}]}`,
+			want:    "output_config.effort: Input should be 'low', 'medium', 'high', 'xhigh' or 'max'",
+		},
+		{
+			name:    "mid-conversation system directive invalid effort",
+			model:   "claude-opus-5-5",
+			payload: `{"model":"claude-opus-5-5","max_tokens":1024,"messages":[{"role":"system","content":[],"output_config":{"effort":"auto"}},{"role":"user","content":"hi"}]}`,
+			want:    "messages.0.output_config.effort: Input should be 'low', 'medium', 'high', 'xhigh' or 'max'",
+		},
+	}
+
+	for _, tc := range cases {
+		for _, path := range []string{"execute", "stream", "count_tokens"} {
+			t.Run(tc.name+"/"+path, func(t *testing.T) {
+				upstream := &midSystemUpstream{}
+				ex := NewClaudeExecutor(midSystemConfig())
+				err := sendClaudePayload(t, path, ex, upstream.context(t, nil), midSystemAuth(), tc.model, []byte(tc.payload), nil)
+				assertClaudePreflightRejectedWithoutUpstream(t, err, upstream.called, tc.want)
+			})
+		}
+	}
+}
+
+func TestClaudeExecutor_PreflightOutputConfigEffortAfterPayloadConfigFinalBarrier(t *testing.T) {
+	helps.ResetClaudeThinkingSignatureCacheForTest()
+	defer helps.ResetClaudeThinkingSignatureCacheForTest()
+
+	t.Run("payload override introducing invalid output_config.effort is rejected locally", func(t *testing.T) {
+		cfg := &config.Config{
+			ClaudeKey: []config.ClaudeKey{{APIKey: "key-123"}},
+			Payload: config.PayloadConfig{
+				Override: []config.PayloadRule{{
+					Models: []config.PayloadModelRule{{Name: "claude-opus-4-7"}},
+					Params: map[string]any{"output_config.effort": "minimal"},
+				}},
+			},
+		}
+		upstream := &midSystemUpstream{}
+		ex := NewClaudeExecutor(cfg)
+		payload := []byte(`{"model":"claude-opus-4-7","max_tokens":1024,"messages":[{"role":"user","content":"hi"}]}`)
+		err := sendClaudePayload(t, "execute", ex, upstream.context(t, nil), midSystemAuth(), "claude-opus-4-7", payload, nil)
+		assertClaudePreflightRejectedWithoutUpstream(t, err, upstream.called, "output_config.effort: Input should be 'low', 'medium', 'high', 'xhigh' or 'max'")
+	})
+
+	t.Run("payload override fixing invalid standalone output_config.effort reaches upstream", func(t *testing.T) {
+		cfg := &config.Config{
+			ClaudeKey: []config.ClaudeKey{{APIKey: "key-123"}},
+			Payload: config.PayloadConfig{
+				Override: []config.PayloadRule{{
+					Models: []config.PayloadModelRule{{Name: "claude-opus-4-7"}},
+					Params: map[string]any{"output_config.effort": "low"},
+				}},
+			},
+		}
+		upstream := &midSystemUpstream{}
+		ex := NewClaudeExecutor(cfg)
+		payload := []byte(`{"model":"claude-opus-4-7","max_tokens":1024,"output_config":{"effort":"minimal"},"messages":[{"role":"user","content":"hi"}]}`)
+		if err := sendClaudePayload(t, "execute", ex, upstream.context(t, nil), midSystemAuth(), "claude-opus-4-7", payload, nil); err != nil {
+			t.Fatalf("Execute() failed after payload override fixed output_config.effort: %v", err)
+		}
+		if !upstream.called {
+			t.Fatal("expected request to reach upstream after payload override fixed output_config.effort")
+		}
+		if got := ojson.GetBytes(upstream.body, "output_config.effort").String(); got != "low" {
+			t.Fatalf("upstream output_config.effort = %q, want low; body=%s", got, upstream.body)
+		}
+	})
+}
+
+func TestClaudeExecutor_PreflightPositiveDoesNotShadowScopedModelNegativeCache(t *testing.T) {
+	helps.ResetClaudeThinkingSignatureCacheForTest()
+	defer helps.ResetClaudeThinkingSignatureCacheForTest()
+
+	validSig := claudePreflightTestEFormSig(16, nil)
+	calls := 0
+	transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		rawBody, _ := io.ReadAll(req.Body)
+		model := ojson.GetBytes(rawBody, "model").String()
+		if model == "claude-sonnet-4-5" {
+			errJSON := `{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid ` + "`signature`" + ` in ` + "`thinking`" + ` block"},"request_id":"req_cross_model"}`
+			return &http.Response{
+				StatusCode: http.StatusBadRequest,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(errJSON)),
+				Request:    req,
+			}, nil
+		}
+		okJSON := `{"id":"msg_opus","type":"message","role":"assistant","model":"claude-opus-4-6","content":[` +
+			`{"type":"thinking","thinking":"verified thought","signature":"` + validSig + `"},` +
+			`{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(okJSON)),
+			Request:    req,
+		}, nil
+	})
+
+	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(transport))
+	ex := NewClaudeExecutor(midSystemConfig())
+	auth := &cliproxyauth.Auth{PoolID: "claude-pool-a", Attributes: map[string]string{"api_key": "key-123"}}
+
+	// Turn 1: claude-opus-4-6 issues validSig -> recorded in positive cache.
+	turn1 := []byte(`{"model":"claude-opus-4-6","max_tokens":2048,"messages":[{"role":"user","content":"hi"}]}`)
+	if err := sendClaudePayload(t, "execute", ex, ctx, auth, "claude-opus-4-6", turn1, nil); err != nil {
+		t.Fatalf("turn 1 failed: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("calls after turn 1 = %d, want 1", calls)
+	}
+
+	// Turn 2 on claude-sonnet-4-5 replays validSig -> upstream returns 400 Invalid signature.
+	replayOnSonnet := []byte(`{"model":"claude-sonnet-4-5","max_tokens":2048,"messages":[` +
+		`{"role":"user","content":"hi"},` +
+		`{"role":"assistant","content":[{"type":"thinking","thinking":"verified thought","signature":"` + validSig + `"},{"type":"text","text":"ok"}]},` +
+		`{"role":"user","content":"continue"}]}`)
+	if err := sendClaudePayload(t, "execute", ex, ctx, auth, "claude-sonnet-4-5", replayOnSonnet, nil); err == nil {
+		t.Fatal("first cross-model replay unexpectedly succeeded")
+	}
+	if calls != 2 {
+		t.Fatalf("calls after cross-model 400 = %d, want 2", calls)
+	}
+
+	// Turn 2 retry on claude-sonnet-4-5 must be blocked locally despite positive cache entry.
+	errRetry := sendClaudePayload(t, "execute", ex, ctx, auth, "claude-sonnet-4-5", replayOnSonnet, nil)
+	assertClaudePreflightRejectedWithoutUpstream(t, errRetry, calls != 2, "messages.1.content.0: Invalid `signature` in `thinking` block")
+
+	// Replaying the same pair back on claude-opus-4-6 remains allowed.
+	replayOnOpus := []byte(`{"model":"claude-opus-4-6","max_tokens":2048,"messages":[` +
+		`{"role":"user","content":"hi"},` +
+		`{"role":"assistant","content":[{"type":"thinking","thinking":"verified thought","signature":"` + validSig + `"},{"type":"text","text":"ok"}]},` +
+		`{"role":"user","content":"continue"}]}`)
+	if err := sendClaudePayload(t, "execute", ex, ctx, auth, "claude-opus-4-6", replayOnOpus, nil); err != nil {
+		t.Fatalf("replay back on claude-opus-4-6 failed: %v", err)
+	}
+	if calls != 3 {
+		t.Fatalf("calls after opus replay = %d, want 3", calls)
+	}
+}
+
+func TestClaudeExecutor_PreflightPreservesValidNativeEffortAndUAHeaders(t *testing.T) {
+	helps.ResetClaudeThinkingSignatureCacheForTest()
+	defer helps.ResetClaudeThinkingSignatureCacheForTest()
+
+	var seenBody []byte
+	var seenHeaders http.Header
+	transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		seenBody, _ = io.ReadAll(req.Body)
+		seenHeaders = req.Header.Clone()
+		okJSON := `{"id":"msg_native","type":"message","role":"assistant","model":"claude-opus-4-7","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(okJSON)),
+			Request:    req,
+		}, nil
+	})
+	nativeHeaders := claudeNativeHelperHeaders("claude-code-20250219,"+claudeNativeHelperCoreBetas+",effort-2025-11-24", "gzip, deflate, br, zstd")
+	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(transport))
+	ex := NewClaudeExecutor(midSystemConfig())
+	payload := []byte(`{"model":"claude-opus-4-7","max_tokens":2048,"output_config":{"effort":"xhigh"},"messages":[{"role":"user","content":"hi"}]}`)
+	if err := sendClaudePayload(t, "execute", ex, ctx, midSystemAuth(), "claude-opus-4-7", payload, nativeHeaders); err != nil {
+		t.Fatalf("valid native request failed: %v", err)
+	}
+	if got := ojson.GetBytes(seenBody, "output_config.effort").String(); got != "xhigh" {
+		t.Fatalf("upstream output_config.effort = %q, want xhigh; body=%s", got, seenBody)
+	}
+	if ojson.GetBytes(seenBody, "thinking").Exists() {
+		t.Fatalf("standalone native effort must not synthesize thinking: %s", seenBody)
+	}
+	if gotUA := seenHeaders.Get("User-Agent"); gotUA != nativeHeaders.Get("User-Agent") {
+		t.Fatalf("upstream User-Agent = %q, want %q", gotUA, nativeHeaders.Get("User-Agent"))
+	}
+}

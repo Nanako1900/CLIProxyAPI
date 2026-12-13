@@ -267,6 +267,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 	// Read-only validation must observe the final configured model and messages.
 	firstPartyAnthropic := isAnthropicUpstreamBase(baseURL)
 	preflightCacheScope := claudePreflightCacheScope(auth)
+	preflightSigScope := helps.ClaudeThinkingSignatureCacheScope(preflightCacheScope, ojson.GetBytesNoCopy(bodyForUpstream, "model").String())
 	if errMidSystem := validateClaudeMidSystemMessageModel(bodyForUpstream, confirmedClaudeCode, firstPartyAnthropic); errMidSystem != nil {
 		return nil, errMidSystem
 	}
@@ -413,7 +414,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 			commitClaudeContinuity(diagnosticsState, messageID, helps.HeaderValueCaseInsensitive(httpResp.Header, "request-id"))
 			e.rememberClaudeOAuthToolAliases(body, oauthToolNamesReverseMap, messageID)
 		})
-		sigObserver := helps.NewClaudeThinkingSignatureStreamObserver(firstPartyAnthropic)
+		sigObserver := helps.NewClaudeThinkingSignatureStreamObserver(firstPartyAnthropic, preflightSigScope)
 		// If the response target is Claude, directly forward complete SSE events without translation.
 		if responseFormat == to {
 			scanner := bufio.NewScanner(streamBody)
