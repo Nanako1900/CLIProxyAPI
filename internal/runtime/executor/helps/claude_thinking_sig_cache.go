@@ -23,7 +23,7 @@ const (
 	claudeThinkingStreamSigCap   = 256 * 1024
 )
 
-var claudeInvalidThinkingSigErrRe = regexp.MustCompile(`messages\.(\d+)\.content\.(\d+):\s*Invalid\s+` + "`?" + `signature` + "`?" + `\s+in\s+` + "`?" + `thinking` + "`?" + `\s+block`)
+var claudeInvalidThinkingSigErrRe = regexp.MustCompile(`messages\.(\d+)\.content\.(\d+):\s*Invalid\s+[` + "`'" + `]?signature[` + "`'" + `]?\s+in\s+[` + "`'" + `]?thinking[` + "`'" + `]?\s+block`)
 
 type claudeThinkingSigEntry struct {
 	thinkingHash [32]byte
@@ -70,6 +70,21 @@ func normalizeClaudeThinkingSigScope(scope []string) string {
 	return strings.TrimSpace(scope[0])
 }
 
+// ClaudeThinkingSignatureCacheScope combines an optional pool/isolation scope
+// with the canonicalized request model so negative cache entries stay isolated
+// across both account pools and target models.
+func ClaudeThinkingSignatureCacheScope(poolScope, model string) string {
+	poolScope = strings.TrimSpace(poolScope)
+	model = strings.ToLower(strings.TrimSpace(model))
+	if model == "" {
+		return poolScope
+	}
+	if poolScope == "" {
+		return "model:" + model
+	}
+	return poolScope + "\x00model:" + model
+}
+
 func claudeThinkingSigNegativeKey(scope string, sigHash, thinkingHash [32]byte) [32]byte {
 	h := sha256.New()
 	if scope != "" {
@@ -83,19 +98,24 @@ func claudeThinkingSigNegativeKey(scope string, sigHash, thinkingHash [32]byte) 
 	return out
 }
 
-func (c *claudeThinkingSigCache) recordPositive(sig string, thinkingHash [32]byte) {
+func (c *claudeThinkingSigCache) recordPositive(scope, sig string, thinkingHash [32]byte) {
 	if sig == "" || len(sig) > sigcompat.MaxClaudeThinkingSignatureLen {
 		return
 	}
 	sigHash := sha256.Sum256([]byte(sig))
+	scope = strings.TrimSpace(scope)
+	scopedNegKey := claudeThinkingSigNegativeKey(scope, sigHash, thinkingHash)
 	defaultNegKey := claudeThinkingSigNegativeKey("", sigHash, thinkingHash)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	// A confirmed upstream response supersedes any default-scope negative entry for the
-	// same pair; exact positive matches also outrank scoped negative entries in check().
-	delete(c.negative, defaultNegKey)
+	// A confirmed upstream response supersedes any matching negative entry for the
+	// same scope (and default scope when unscoped).
+	delete(c.negative, scopedNegKey)
+	if scope != "" {
+		delete(c.negative, defaultNegKey)
+	}
 
 	if _, exists := c.positive[sigHash]; exists {
 		c.positive[sigHash] = claudeThinkingSigEntry{thinkingHash: thinkingHash}
@@ -123,10 +143,9 @@ func (c *claudeThinkingSigCache) recordNegative(scope, sig, thinkingText string)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	// Never negative-cache a pair that was previously observed in a valid first-party response.
-	if entry, exists := c.positive[sigHash]; exists && entry.thinkingHash == thinkingHash {
-		return
-	}
+	// Record explicit upstream 400 rejections even when sigHash was previously
+	// seen in c.positive: a signature that succeeded on another model, account,
+	// or prefix can still be rejected in this (scope, model) context.
 	ttl := c.negativeTTL
 	if ttl <= 0 {
 		ttl = claudeThinkingSigNegativeTTL
@@ -158,6 +177,12 @@ func (c *claudeThinkingSigCache) check(scope, sig, thinkingText string, checkThi
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
+	// Explicit scoped negative entries take precedence over unscoped positive
+	// observations so cross-model, cross-account, or prefix-mismatch rejections
+	// stop retrying against upstream within the negative TTL.
+	if expiresAt, rejected := c.negative[negKey]; rejected && !c.now().After(expiresAt) {
+		return false, "signature was previously rejected by upstream"
+	}
 	if entry, found := c.positive[sigHash]; found {
 		if entry.thinkingHash == thinkingHash {
 			return true, ""
@@ -165,9 +190,6 @@ func (c *claudeThinkingSigCache) check(scope, sig, thinkingText string, checkThi
 		if checkThinkingHash {
 			return false, "thinking text was modified relative to the upstream signature"
 		}
-	}
-	if expiresAt, rejected := c.negative[negKey]; rejected && !c.now().After(expiresAt) {
-		return false, "signature was previously rejected by upstream"
 	}
 	return true, ""
 }
@@ -188,14 +210,14 @@ func (c *claudeThinkingSigCache) reset() {
 // RecordClaudeThinkingSignatureHash records a verified first-party Anthropic
 // thinking signature together with the SHA-256 digest of its thinking text.
 // No plaintext thinking content or raw signature is retained in memory.
-func RecordClaudeThinkingSignatureHash(sig string, thinkingHash [32]byte) {
-	globalClaudeThinkingSigCache.recordPositive(sig, thinkingHash)
+func RecordClaudeThinkingSignatureHash(sig string, thinkingHash [32]byte, scope ...string) {
+	globalClaudeThinkingSigCache.recordPositive(normalizeClaudeThinkingSigScope(scope), sig, thinkingHash)
 }
 
 // RecordClaudeThinkingSignatureResponse extracts completed thinking blocks from
 // a non-streaming Anthropic JSON message response and records their signature
 // digests in the bounded integrity cache.
-func RecordClaudeThinkingSignatureResponse(body []byte, firstPartyAnthropic bool) {
+func RecordClaudeThinkingSignatureResponse(body []byte, firstPartyAnthropic bool, scope ...string) {
 	if !firstPartyAnthropic || len(body) == 0 || !ojson.ValidBytes(body) {
 		return
 	}
@@ -203,6 +225,7 @@ func RecordClaudeThinkingSignatureResponse(body []byte, firstPartyAnthropic bool
 	if !content.IsArray() {
 		return
 	}
+	cacheScope := normalizeClaudeThinkingSigScope(scope)
 	content.ForEach(func(_, block ojson.Result) bool {
 		if !block.IsObject() || block.Get("type").String() != "thinking" {
 			return true
@@ -220,7 +243,7 @@ func RecordClaudeThinkingSignatureResponse(body []byte, firstPartyAnthropic bool
 			return true
 		}
 		thinkingHash := sha256.Sum256([]byte(thinkingField.String()))
-		globalClaudeThinkingSigCache.recordPositive(sig, thinkingHash)
+		globalClaudeThinkingSigCache.recordPositive(cacheScope, sig, thinkingHash)
 		return true
 	})
 }
@@ -265,7 +288,9 @@ func RecordClaudeUpstreamInvalidThinkingSignature(requestBody []byte, statusCode
 	if !thinkingField.Exists() || thinkingField.Type != ojson.String {
 		return
 	}
-	globalClaudeThinkingSigCache.recordNegative(normalizeClaudeThinkingSigScope(scope), sigField.String(), thinkingField.String())
+	reqModel := ojson.GetBytesNoCopy(requestBody, "model").String()
+	cacheScope := ClaudeThinkingSignatureCacheScope(normalizeClaudeThinkingSigScope(scope), reqModel)
+	globalClaudeThinkingSigCache.recordNegative(cacheScope, sigField.String(), thinkingField.String())
 }
 
 // CheckClaudeThinkingSignatureIntegrity checks a replayed thinking block against
@@ -305,15 +330,17 @@ type claudeThinkingStreamBlock struct {
 // buffering plaintext thinking text in memory.
 type ClaudeThinkingSignatureStreamObserver struct {
 	firstPartyAnthropic bool
+	cacheScope          string
 	failed              bool
 	blocks              map[int]*claudeThinkingStreamBlock
 }
 
 // NewClaudeThinkingSignatureStreamObserver creates an SSE observer for thinking
 // block signatures. When firstPartyAnthropic is false, ObserveSSEEvent is a no-op.
-func NewClaudeThinkingSignatureStreamObserver(firstPartyAnthropic bool) *ClaudeThinkingSignatureStreamObserver {
+func NewClaudeThinkingSignatureStreamObserver(firstPartyAnthropic bool, scope ...string) *ClaudeThinkingSignatureStreamObserver {
 	return &ClaudeThinkingSignatureStreamObserver{
 		firstPartyAnthropic: firstPartyAnthropic,
+		cacheScope:          normalizeClaudeThinkingSigScope(scope),
 	}
 }
 
@@ -398,7 +425,7 @@ func (o *ClaudeThinkingSignatureStreamObserver) ObserveSSEEvent(rawEvent []byte)
 		}
 		var thinkingHash [32]byte
 		copy(thinkingHash[:], blk.hasher.Sum(nil))
-		globalClaudeThinkingSigCache.recordPositive(blk.sig.String(), thinkingHash)
+		globalClaudeThinkingSigCache.recordPositive(o.cacheScope, blk.sig.String(), thinkingHash)
 	}
 }
 

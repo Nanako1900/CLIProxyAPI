@@ -19,6 +19,8 @@ const (
 	claudeMinEFormCryptoBytesLen     = 16
 )
 
+var claudeStrictBase64 = base64.StdEncoding.Strict()
+
 // ClaudePreflightOptions controls which strict Anthropic invariants apply during
 // read-only preflight validation of the final Claude upstream request body.
 type ClaudePreflightOptions struct {
@@ -107,6 +109,7 @@ func ValidateClaudeUpstreamRequest(body []byte, opts ClaudePreflightOptions) err
 	if !modelField.Exists() || modelField.Type != ojson.String || strings.TrimSpace(modelField.String()) == "" {
 		return newClaudePreflightError("model must be a non-empty string")
 	}
+	model := strings.TrimSpace(modelField.String())
 
 	var maxTokens int64
 	hasMaxTokens := false
@@ -143,13 +146,19 @@ func ValidateClaudeUpstreamRequest(body []byte, opts ClaudePreflightOptions) err
 		return err
 	}
 
+	if opts.FirstPartyAnthropic {
+		if err := validateClaudeOutputConfig("output_config", root.Get("output_config")); err != nil {
+			return err
+		}
+	}
+
 	if opts.FirstPartyAnthropic && !opts.CountTokens {
 		if err := validateClaudeTopLevelThinking(root, toolChoiceType, hasMaxTokens, maxTokens, opts.PayloadTouchedToolChoice); err != nil {
 			return err
 		}
 	}
 
-	if err := validateClaudeMessages(root, opts, &cacheBreakpoints); err != nil {
+	if err := validateClaudeMessages(root, model, opts, &cacheBreakpoints); err != nil {
 		return err
 	}
 
@@ -307,7 +316,29 @@ func validateClaudeTopLevelThinking(root ojson.Result, toolChoiceType string, ha
 	return nil
 }
 
-func validateClaudeMessages(root ojson.Result, opts ClaudePreflightOptions, cacheBreakpoints *int) error {
+func validateClaudeOutputConfig(path string, oc ojson.Result) error {
+	if !oc.Exists() || oc.Type == ojson.Null {
+		return nil
+	}
+	if !oc.IsObject() {
+		return newClaudePreflightError("%s must be an object", path)
+	}
+	effort := oc.Get("effort")
+	if !effort.Exists() || effort.Type == ojson.Null {
+		return nil
+	}
+	if effort.Type != ojson.String {
+		return newClaudePreflightError("%s.effort: Input should be 'low', 'medium', 'high', 'xhigh' or 'max'", path)
+	}
+	switch effort.String() {
+	case "low", "medium", "high", "xhigh", "max":
+		return nil
+	default:
+		return newClaudePreflightError("%s.effort: Input should be 'low', 'medium', 'high', 'xhigh' or 'max'", path)
+	}
+}
+
+func validateClaudeMessages(root ojson.Result, model string, opts ClaudePreflightOptions, cacheBreakpoints *int) error {
 	messagesField := root.Get("messages")
 	if !messagesField.Exists() || !messagesField.IsArray() {
 		return newClaudePreflightError("messages must be a non-empty array")
@@ -338,6 +369,12 @@ func validateClaudeMessages(root ojson.Result, opts ClaudePreflightOptions, cach
 			return newClaudePreflightError("messages.%d.role: must be a string", i)
 		}
 		roleRaw := roleField.String()
+
+		if opts.FirstPartyAnthropic {
+			if err := validateClaudeOutputConfig(fmt.Sprintf("messages.%d.output_config", i), msg.Get("output_config")); err != nil {
+				return err
+			}
+		}
 
 		if strings.EqualFold(strings.TrimSpace(roleRaw), "system") {
 			if err := validateClaudeSystemMessageTurn(i, roleRaw, msg, opts.FirstPartyAnthropic, cacheBreakpoints); err != nil {
@@ -372,7 +409,7 @@ func validateClaudeMessages(root ojson.Result, opts ClaudePreflightOptions, cach
 		}
 
 		for j, block := range blocks {
-			if err := validateClaudeContentBlock(i, j, roleRaw, block, opts, curRun, cacheBreakpoints); err != nil {
+			if err := validateClaudeContentBlock(i, j, roleRaw, block, model, opts, curRun, cacheBreakpoints); err != nil {
 				return err
 			}
 		}
@@ -451,6 +488,7 @@ func validateClaudeContentBlock(
 	msgIdx, blockIdx int,
 	role string,
 	block ojson.Result,
+	model string,
 	opts ClaudePreflightOptions,
 	run *claudeTurnRun,
 	cacheBreakpoints *int,
@@ -491,7 +529,7 @@ func validateClaudeContentBlock(
 		if role != "assistant" {
 			return newClaudePreflightError("messages.%d.content.%d: thinking blocks are only allowed in assistant messages", msgIdx, blockIdx)
 		}
-		return validateClaudeThinkingBlock(msgIdx, blockIdx, block, opts)
+		return validateClaudeThinkingBlock(msgIdx, blockIdx, block, model, opts)
 	case "redacted_thinking":
 		if role != "assistant" {
 			return newClaudePreflightError("messages.%d.content.%d: redacted_thinking blocks are only allowed in assistant messages", msgIdx, blockIdx)
@@ -577,7 +615,7 @@ func validateClaudeToolResultContent(msgIdx, blockIdx int, content ojson.Result)
 	return nil
 }
 
-func validateClaudeThinkingBlock(msgIdx, blockIdx int, block ojson.Result, opts ClaudePreflightOptions) error {
+func validateClaudeThinkingBlock(msgIdx, blockIdx int, block ojson.Result, model string, opts ClaudePreflightOptions) error {
 	sigField := block.Get("signature")
 	if sigField.Exists() && sigField.Type == ojson.String && sigcompat.IsCodexCommentarySignatureMarker(sigField.String()) {
 		return newClaudePreflightError("messages.%d.content.%d: Invalid `signature` in `thinking` block", msgIdx, blockIdx)
@@ -605,12 +643,12 @@ func validateClaudeThinkingBlock(msgIdx, blockIdx int, block ojson.Result, opts 
 	checkClassicThinkingHash := false
 	switch rawSig[0] {
 	case 'E':
-		decoded, errDecode := base64.StdEncoding.DecodeString(rawSig)
+		decoded, errDecode := claudeStrictBase64.DecodeString(rawSig)
 		if errDecode != nil || len(decoded) == 0 {
 			return newClaudePreflightError("messages.%d.content.%d: Invalid `signature` in `thinking` block", msgIdx, blockIdx)
 		}
 		tree, errInspect := sigcompat.InspectClaudeSignaturePayload(decoded, 1)
-		if errInspect != nil {
+		if errInspect != nil || tree.ChannelID == 0 {
 			return newClaudePreflightError("messages.%d.content.%d: Invalid `signature` in `thinking` block", msgIdx, blockIdx)
 		}
 		// api.anthropic.com only accepts infra_default (Field 2 absent);
@@ -628,8 +666,11 @@ func validateClaudeThinkingBlock(msgIdx, blockIdx int, block ojson.Result, opts 
 		// channels on native Claude pass-through.
 		checkClassicThinkingHash = opts.NativeClaudeSource && (tree.ChannelID == 11 || tree.ChannelID == 12)
 	case 'C':
+		if decoded, errDecode := claudeStrictBase64.DecodeString(rawSig); errDecode != nil || len(decoded) == 0 {
+			return newClaudePreflightError("messages.%d.content.%d: Invalid `signature` in `thinking` block", msgIdx, blockIdx)
+		}
 		info, errInspect := sigcompat.InspectClaudeCAISSignature(rawSig)
-		if errInspect != nil {
+		if errInspect != nil || info.ChannelID == 0 || info.SignatureLen < claudeMinEFormCryptoBytesLen {
 			return newClaudePreflightError("messages.%d.content.%d: Invalid `signature` in `thinking` block", msgIdx, blockIdx)
 		}
 		if info.Infrastructure != nil {
@@ -641,7 +682,8 @@ func validateClaudeThinkingBlock(msgIdx, blockIdx int, block ojson.Result, opts 
 		return newClaudePreflightError("messages.%d.content.%d: Invalid `signature` in `thinking` block", msgIdx, blockIdx)
 	}
 
-	if ok, _ := CheckClaudeThinkingSignatureIntegrity(rawSig, thinkingText, checkClassicThinkingHash, opts.CacheScope); !ok {
+	cacheScope := ClaudeThinkingSignatureCacheScope(opts.CacheScope, model)
+	if ok, _ := CheckClaudeThinkingSignatureIntegrity(rawSig, thinkingText, checkClassicThinkingHash, cacheScope); !ok {
 		return newClaudePreflightError("messages.%d.content.%d: Invalid `signature` in `thinking` block", msgIdx, blockIdx)
 	}
 

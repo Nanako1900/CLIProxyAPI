@@ -50,17 +50,27 @@ func buildPreflightTestEFormSignature(channelID uint64, infra *uint64, includeCr
 }
 
 func buildPreflightTestCAISSignature(infra *uint64) string {
+	return buildPreflightTestCAISSignatureWithOptions(16, infra, 64, "thinking")
+}
+
+func buildPreflightTestCAISSignatureWithOptions(channelID uint64, infra *uint64, sigBytesLen int, blockKind string) string {
 	var ch []byte
 	ch = protowire.AppendTag(ch, 1, protowire.VarintType)
-	ch = protowire.AppendVarint(ch, 16)
+	ch = protowire.AppendVarint(ch, channelID)
 	if infra != nil {
 		ch = protowire.AppendTag(ch, 2, protowire.VarintType)
 		ch = protowire.AppendVarint(ch, *infra)
 	}
-	ch = protowire.AppendTag(ch, 5, protowire.BytesType)
-	ch = protowire.AppendBytes(ch, bytes.Repeat([]byte{0xEF}, 64))
+	if sigBytesLen > 0 {
+		ch = protowire.AppendTag(ch, 5, protowire.BytesType)
+		ch = protowire.AppendBytes(ch, bytes.Repeat([]byte{0xEF}, sigBytesLen))
+	}
 	ch = protowire.AppendTag(ch, 6, protowire.BytesType)
 	ch = protowire.AppendString(ch, "claude-opus-5")
+	if blockKind != "" {
+		ch = protowire.AppendTag(ch, 8, protowire.BytesType)
+		ch = protowire.AppendString(ch, blockKind)
+	}
 
 	var container []byte
 	container = protowire.AppendTag(container, 1, protowire.BytesType)
@@ -74,6 +84,32 @@ func buildPreflightTestCAISSignature(infra *uint64) string {
 	payload = protowire.AppendTag(payload, 3, protowire.VarintType)
 	payload = protowire.AppendVarint(payload, 1)
 	return base64.StdEncoding.EncodeToString(payload)
+}
+
+func makeNonCanonicalPaddedBase64(t *testing.T, encoded string) string {
+	t.Helper()
+	// Ensure we pick a payload whose canonical base64 ends with '=' or '==' and
+	// flip a low unused trailing bit before the padding character so non-strict
+	// base64 accepts it while strict RFC 4648 decoding rejects it.
+	decoded, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		t.Fatalf("decode base64 fixture: %v", err)
+	}
+	if len(decoded)%3 == 0 {
+		t.Fatalf("fixture %q has no padding to corrupt", encoded)
+	}
+	raw := []byte(encoded)
+	lastDataIdx := len(raw) - 1
+	for lastDataIdx > 0 && raw[lastDataIdx] == '=' {
+		lastDataIdx--
+	}
+	const stdAlpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	idx := strings.IndexByte(stdAlpha, raw[lastDataIdx])
+	if idx < 0 {
+		t.Fatalf("unexpected base64 char %q", raw[lastDataIdx])
+	}
+	raw[lastDataIdx] = stdAlpha[idx^1]
+	return string(raw)
 }
 
 func assertPreflightRejected(t *testing.T, err error, wantSnippet string) {
@@ -109,8 +145,13 @@ func TestValidateClaudeUpstreamRequest_RejectsInvalidThinkingSignatures(t *testi
 	antigravityR := base64.StdEncoding.EncodeToString([]byte(googleE))
 	antigravityQ := signaturetest.AntigravityCAQS()
 	stubE := buildPreflightTestEFormSignature(12, nil, false)
+	zeroChannelE := buildPreflightTestEFormSignature(0, nil, true)
 	googleCAIS := buildPreflightTestCAISSignature(&googleInfra)
 	awsCAIS := buildPreflightTestCAISSignature(&awsInfra)
+	zeroChannelCAIS := buildPreflightTestCAISSignatureWithOptions(0, nil, 64, "thinking")
+	shortCryptoCAIS := buildPreflightTestCAISSignatureWithOptions(16, nil, 4, "thinking")
+	nonCanonicalE := makeNonCanonicalPaddedBase64(t, buildPreflightTestEFormSignature(12, nil, true))
+	nonCanonicalCAIS := makeNonCanonicalPaddedBase64(t, buildPreflightTestCAISSignatureWithOptions(16, nil, 63, "thinking"))
 
 	// Record validClassicE in positive cache to test classic E-form tampering detection.
 	RecordClaudeThinkingSignatureHash(validClassicE, sha256.Sum256([]byte("original thinking")))
@@ -146,6 +187,11 @@ func TestValidateClaudeUpstreamRequest_RejectsInvalidThinkingSignatures(t *testi
 		{name: "google infra CAIS", thinking: `"ok"`, sigJSON: `,"signature":"` + googleCAIS + `"`, want: "messages.1.content.0: Invalid `signature` in `thinking` block"},
 		{name: "aws infra CAIS", thinking: `"ok"`, sigJSON: `,"signature":"` + awsCAIS + `"`, want: "messages.1.content.0: Invalid `signature` in `thinking` block"},
 		{name: "stub E-form missing crypto bytes", thinking: `"ok"`, sigJSON: `,"signature":"` + stubE + `"`, want: "messages.1.content.0: Invalid `signature` in `thinking` block"},
+		{name: "zero channel_id E-form", thinking: `"ok"`, sigJSON: `,"signature":"` + zeroChannelE + `"`, want: "messages.1.content.0: Invalid `signature` in `thinking` block"},
+		{name: "zero channel_id CAIS", thinking: `"ok"`, sigJSON: `,"signature":"` + zeroChannelCAIS + `"`, want: "messages.1.content.0: Invalid `signature` in `thinking` block"},
+		{name: "short crypto bytes CAIS", thinking: `"ok"`, sigJSON: `,"signature":"` + shortCryptoCAIS + `"`, want: "messages.1.content.0: Invalid `signature` in `thinking` block"},
+		{name: "non-canonical trailing pad bits E-form", thinking: `"ok"`, sigJSON: `,"signature":"` + nonCanonicalE + `"`, want: "messages.1.content.0: Invalid `signature` in `thinking` block"},
+		{name: "non-canonical trailing pad bits CAIS", thinking: `"ok"`, sigJSON: `,"signature":"` + nonCanonicalCAIS + `"`, want: "messages.1.content.0: Invalid `signature` in `thinking` block"},
 		{name: "tampered thinking text on classic E-form", thinking: `"edited thinking"`, sigJSON: `,"signature":"` + validClassicE + `"`, want: "messages.1.content.0: Invalid `signature` in `thinking` block"},
 		{name: "previously upstream-rejected pair", thinking: `"rejected thought"`, sigJSON: `,"signature":"` + negSig + `"`, want: "messages.1.content.0: Invalid `signature` in `thinking` block"},
 	}
@@ -213,6 +259,18 @@ func TestValidateClaudeUpstreamRequest_RejectsGuaranteed400Shapes(t *testing.T) 
 		{name: "tool_choice type=tool missing name", payload: `{"model":"claude-opus-4-6","max_tokens":64,"tool_choice":{"type":"tool"},"messages":[{"role":"user","content":"hi"}]}`, want: "tool_choice.name"},
 		{name: "custom tool missing name", payload: `{"model":"claude-opus-4-6","max_tokens":64,"tools":[{"input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"}]}`, want: "tools.0.name"},
 		{name: "custom tool non-object input_schema", payload: `{"model":"claude-opus-4-6","max_tokens":64,"tools":[{"name":"bad","input_schema":"nope"}],"messages":[{"role":"user","content":"hi"}]}`, want: "tools.0.input_schema"},
+		{name: "non-object top-level output_config", payload: `{"model":"claude-opus-4-7","max_tokens":64,"output_config":"high","messages":[{"role":"user","content":"hi"}]}`, want: "output_config must be an object"},
+		{name: "top-level output_config.effort minimal", payload: `{"model":"claude-opus-4-7","max_tokens":64,"output_config":{"effort":"minimal"},"messages":[{"role":"user","content":"hi"}]}`, want: "output_config.effort: Input should be 'low', 'medium', 'high', 'xhigh' or 'max'"},
+		{name: "top-level output_config.effort none", payload: `{"model":"claude-opus-4-7","max_tokens":64,"output_config":{"effort":"none"},"messages":[{"role":"user","content":"hi"}]}`, want: "output_config.effort: Input should be 'low', 'medium', 'high', 'xhigh' or 'max'"},
+		{name: "top-level output_config.effort auto", payload: `{"model":"claude-opus-4-7","max_tokens":64,"output_config":{"effort":"auto"},"messages":[{"role":"user","content":"hi"}]}`, want: "output_config.effort: Input should be 'low', 'medium', 'high', 'xhigh' or 'max'"},
+		{name: "top-level output_config.effort empty", payload: `{"model":"claude-opus-4-7","max_tokens":64,"output_config":{"effort":""},"messages":[{"role":"user","content":"hi"}]}`, want: "output_config.effort: Input should be 'low', 'medium', 'high', 'xhigh' or 'max'"},
+		{name: "top-level output_config.effort uppercase", payload: `{"model":"claude-opus-4-7","max_tokens":64,"output_config":{"effort":"HIGH"},"messages":[{"role":"user","content":"hi"}]}`, want: "output_config.effort: Input should be 'low', 'medium', 'high', 'xhigh' or 'max'"},
+		{name: "top-level output_config.effort whitespace padded", payload: `{"model":"claude-opus-4-7","max_tokens":64,"output_config":{"effort":" high "},"messages":[{"role":"user","content":"hi"}]}`, want: "output_config.effort: Input should be 'low', 'medium', 'high', 'xhigh' or 'max'"},
+		{name: "top-level output_config.effort numeric", payload: `{"model":"claude-opus-4-7","max_tokens":64,"output_config":{"effort":123},"messages":[{"role":"user","content":"hi"}]}`, want: "output_config.effort: Input should be 'low', 'medium', 'high', 'xhigh' or 'max'"},
+		{name: "directive system message invalid effort minimal", payload: `{"model":"claude-opus-5-5","max_tokens":64,"messages":[{"role":"system","content":[],"output_config":{"effort":"minimal"}},{"role":"user","content":"hi"}]}`, want: "messages.0.output_config.effort: Input should be 'low', 'medium', 'high', 'xhigh' or 'max'"},
+		{name: "directive system message empty effort", payload: `{"model":"claude-opus-5-5","max_tokens":64,"messages":[{"role":"system","content":[],"output_config":{"effort":""}},{"role":"user","content":"hi"}]}`, want: "messages.0.output_config.effort: Input should be 'low', 'medium', 'high', 'xhigh' or 'max'"},
+		{name: "directive system message non-object output_config", payload: `{"model":"claude-opus-5-5","max_tokens":64,"messages":[{"role":"system","content":[],"output_config":"low"},{"role":"user","content":"hi"}]}`, want: "messages.0.output_config must be an object"},
+		{name: "user message invalid output_config.effort", payload: `{"model":"claude-opus-5-5","max_tokens":64,"messages":[{"role":"user","content":"hi","output_config":{"effort":"ultra"}}]}`, want: "messages.0.output_config.effort: Input should be 'low', 'medium', 'high', 'xhigh' or 'max'"},
 	}
 
 	for _, tc := range cases {
@@ -361,9 +419,29 @@ func TestValidateClaudeUpstreamRequest_AllowsAllLegitimateFeatures(t *testing.T)
 				`{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"search","input":{"q":"go"}}]}]}`,
 		},
 		{
-			name: "Third-party gateway allows leading assistant and opaque compat signature",
+			name: "All valid output_config shapes and efforts plus CAIS narration",
+			opts: firstPartyNative,
+			payload: `{"model":"claude-opus-5-5","max_tokens":4096,"output_config":{"effort":"xhigh","format":{"type":"json_schema","schema":{"type":"object"}}},` +
+				`"messages":[` +
+				`{"role":"system","content":[],"output_config":{"effort":"low"}},` +
+				`{"role":"system","content":[],"output_config":{"effort":"medium"}},` +
+				`{"role":"system","content":[],"output_config":{"effort":"high"}},` +
+				`{"role":"system","content":[],"output_config":{"effort":"max"}},` +
+				`{"role":"system","content":[],"output_config":{"effort":null,"timing":{"now":"2026-12-13T00:00:00Z"}}},` +
+				`{"role":"user","content":"hi"},` +
+				`{"role":"assistant","content":[{"type":"thinking","thinking":"narration summary","signature":"` + buildPreflightTestCAISSignatureWithOptions(16, nil, 64, "narration") + `"},{"type":"text","text":"ok"}]},` +
+				`{"role":"user","content":"next","output_config":null}]}`,
+		},
+		{
+			name: "count_tokens with valid output_config.effort and null effort",
+			opts: firstPartyCountTokens,
+			payload: `{"model":"claude-opus-4-7","output_config":{"effort":"max"},` +
+				`"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "Third-party gateway allows leading assistant, opaque compat signature, and custom effort",
 			opts: thirdParty,
-			payload: `{"model":"mimo-v2","messages":[` +
+			payload: `{"model":"mimo-v2","output_config":{"effort":"minimal"},"messages":[` +
 				`{"role":"assistant","content":[{"type":"thinking","thinking":"r","signature":"EgI="},{"type":"text","text":"ok"}]},` +
 				`{"role":"user","content":"next"}]}`,
 		},

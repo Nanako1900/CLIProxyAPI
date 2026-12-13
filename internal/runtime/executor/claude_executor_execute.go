@@ -273,6 +273,7 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	// Read-only validation must observe the final configured model and messages.
 	firstPartyAnthropic := isAnthropicUpstreamBase(baseURL)
 	preflightCacheScope := claudePreflightCacheScope(auth)
+	preflightSigScope := helps.ClaudeThinkingSignatureCacheScope(preflightCacheScope, ojson.GetBytesNoCopy(bodyForUpstream, "model").String())
 	if errMidSystem := validateClaudeMidSystemMessageModel(bodyForUpstream, confirmedClaudeCode, firstPartyAnthropic); errMidSystem != nil {
 		return resp, errMidSystem
 	}
@@ -401,7 +402,7 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		var upstreamMessageID string
 		var upstreamStreamErr error
 		upstreamCompleted := false
-		sigObserver := helps.NewClaudeThinkingSignatureStreamObserver(firstPartyAnthropic)
+		sigObserver := helps.NewClaudeThinkingSignatureStreamObserver(firstPartyAnthropic, preflightSigScope)
 		for i, line := range lines {
 			eventBuf.Write(line)
 			eventBuf.WriteByte('\n')
@@ -454,7 +455,7 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 			reporter.PublishFailureWithDetail(ctx, helps.ParseClaudeUsage(data), errRefusal)
 			return resp, errRefusal
 		}
-		helps.RecordClaudeThinkingSignatureResponse(data, firstPartyAnthropic)
+		helps.RecordClaudeThinkingSignatureResponse(data, firstPartyAnthropic, preflightSigScope)
 	}
 	advisorState.RecordAccepted()
 	if upstreamStream {

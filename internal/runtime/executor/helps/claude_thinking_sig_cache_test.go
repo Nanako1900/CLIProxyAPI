@@ -99,47 +99,78 @@ func TestClaudeThinkingSignatureCache_NegativeCacheLifecycle(t *testing.T) {
 		`{"role":"user","content":"next"}]}`)
 	errBody := []byte(`{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid ` + "`signature`" + ` in ` + "`thinking`" + ` block"},"request_id":"req_test"}`)
 
+	opusScope := ClaudeThinkingSignatureCacheScope("", "claude-opus-4-6")
+	sonnetScope := ClaudeThinkingSignatureCacheScope("", "claude-sonnet-4-5")
+
 	// Non-400 or non-first-party must not negative-cache.
 	RecordClaudeUpstreamInvalidThinkingSignature(reqBody, http.StatusInternalServerError, errBody, true)
 	RecordClaudeUpstreamInvalidThinkingSignature(reqBody, http.StatusBadRequest, errBody, false)
-	if ok, reason := CheckClaudeThinkingSignatureIntegrity(sig, "bad thought", false); !ok {
+	if ok, reason := CheckClaudeThinkingSignatureIntegrity(sig, "bad thought", false, opusScope); !ok {
 		t.Fatalf("unexpected rejection before valid 400 record: %s", reason)
 	}
 
-	// First-party 400 negative-caches the exact (sig, thinking) pair.
+	// First-party 400 negative-caches the exact (scope, model, sig, thinking) pair.
 	RecordClaudeUpstreamInvalidThinkingSignature(reqBody, http.StatusBadRequest, errBody, true)
-	if ok, _ := CheckClaudeThinkingSignatureIntegrity(sig, "bad thought", false); ok {
-		t.Fatal("expected exact rejected (sig, thinking) pair to be rejected by negative cache")
+	if ok, _ := CheckClaudeThinkingSignatureIntegrity(sig, "bad thought", false, opusScope); ok {
+		t.Fatal("expected exact rejected (model, sig, thinking) pair to be rejected by negative cache")
+	}
+
+	// Different model is isolated from claude-opus-4-6's negative cache entry.
+	if ok, reason := CheckClaudeThinkingSignatureIntegrity(sig, "bad thought", false, sonnetScope); !ok {
+		t.Fatalf("different model should not be blocked by claude-opus-4-6 negative cache: %s", reason)
 	}
 
 	// Changing thinking text or signature bypasses the negative cache entry.
-	if ok, reason := CheckClaudeThinkingSignatureIntegrity(sig, "fixed thought", false); !ok {
+	if ok, reason := CheckClaudeThinkingSignatureIntegrity(sig, "fixed thought", false, opusScope); !ok {
 		t.Fatalf("different thinking text should not be blocked by negative cache: %s", reason)
 	}
-	if ok, reason := CheckClaudeThinkingSignatureIntegrity("EotherSig==", "bad thought", false); !ok {
+	if ok, reason := CheckClaudeThinkingSignatureIntegrity("EotherSig==", "bad thought", false, opusScope); !ok {
 		t.Fatalf("different signature should not be blocked by negative cache: %s", reason)
 	}
 
-	// Recording a verified positive response supersedes the negative cache entry.
-	RecordClaudeThinkingSignatureHash(sig, sha256.Sum256([]byte("bad thought")))
-	if ok, reason := CheckClaudeThinkingSignatureIntegrity(sig, "bad thought", true); !ok {
-		t.Fatalf("positive record should supersede negative cache: %s", reason)
+	// Recording a verified positive response in the same scope supersedes the negative cache entry.
+	RecordClaudeThinkingSignatureHash(sig, sha256.Sum256([]byte("bad thought")), opusScope)
+	if ok, reason := CheckClaudeThinkingSignatureIntegrity(sig, "bad thought", true, opusScope); !ok {
+		t.Fatalf("positive record in same scope should supersede negative cache: %s", reason)
 	}
 }
 
-func TestClaudeThinkingSignatureCache_PositiveProtectsAgainstNegative(t *testing.T) {
+func TestClaudeThinkingSignatureCache_Upstream400OverridesUnscopedPositiveWithinScopeAndModel(t *testing.T) {
 	ResetClaudeThinkingSignatureCacheForTest()
 	defer ResetClaudeThinkingSignatureCacheForTest()
 
-	sig := "EsigAlreadyValid1234567890=="
-	RecordClaudeThinkingSignatureHash(sig, sha256.Sum256([]byte("good thought")))
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	SetClaudeThinkingSignatureCacheNowFuncForTest(func() time.Time { return now })
 
-	reqBody := []byte(`{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"thinking","thinking":"good thought","signature":"` + sig + `"}]}]}`)
+	sig := "EsigObservedThenRejected1234567890=="
+	opusPoolA := ClaudeThinkingSignatureCacheScope("pool:claude-a", "claude-opus-4-6")
+	sonnetPoolA := ClaudeThinkingSignatureCacheScope("pool:claude-a", "claude-sonnet-4-5")
+	sonnetPoolB := ClaudeThinkingSignatureCacheScope("pool:claude-b", "claude-sonnet-4-5")
+
+	// Turn 1 observed (sig, "good thought") from claude-opus-4-6 in pool A.
+	RecordClaudeThinkingSignatureHash(sig, sha256.Sum256([]byte("good thought")), opusPoolA)
+
+	// Turn 2 replays the exact same pair on claude-sonnet-4-5 in pool A and receives upstream 400.
+	reqBody := []byte(`{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"thinking","thinking":"good thought","signature":"` + sig + `"}]}]}`)
 	errBody := []byte(`{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid ` + "`signature`" + ` in ` + "`thinking`" + ` block"}}`)
-	RecordClaudeUpstreamInvalidThinkingSignature(reqBody, http.StatusBadRequest, errBody, true)
+	RecordClaudeUpstreamInvalidThinkingSignature(reqBody, http.StatusBadRequest, errBody, true, "pool:claude-a")
 
-	if ok, reason := CheckClaudeThinkingSignatureIntegrity(sig, "good thought", true); !ok {
-		t.Fatalf("previously confirmed positive pair must remain valid: %s", reason)
+	// Retrying on claude-sonnet-4-5 in pool A must be blocked (positive must not shadow scoped negative).
+	if ok, _ := CheckClaudeThinkingSignatureIntegrity(sig, "good thought", true, sonnetPoolA); ok {
+		t.Fatal("scoped upstream 400 must block retry even when signature exists in positive cache")
+	}
+	// Original model in pool A and another pool remain unaffected.
+	if ok, reason := CheckClaudeThinkingSignatureIntegrity(sig, "good thought", true, opusPoolA); !ok {
+		t.Fatalf("original model scope was unexpectedly blocked: %s", reason)
+	}
+	if ok, reason := CheckClaudeThinkingSignatureIntegrity(sig, "good thought", true, sonnetPoolB); !ok {
+		t.Fatalf("other pool scope was unexpectedly blocked: %s", reason)
+	}
+
+	// Advancing past TTL restores access cleanly.
+	now = now.Add(claudeThinkingSigNegativeTTL + time.Second)
+	if ok, reason := CheckClaudeThinkingSignatureIntegrity(sig, "good thought", true, sonnetPoolA); !ok {
+		t.Fatalf("negative cache entry did not expire after TTL: %s", reason)
 	}
 }
 
