@@ -136,11 +136,20 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 	if !isProbeOrHelper {
 		isProbeOrHelper = isClaudeProbeOrHelperRequestDoc(doc)
 	}
+	passthroughFirstParty := confirmedClaudeCode && !cloaked && !wirePolicy.ExplicitNever && !wirePolicy.Uncloak && fp.ProfileClaudeCodeCLI && isAnthropicUpstreamBase(baseURL)
+	if passthroughFirstParty && !isProbeOrHelper && !claudeCodeDetection.HelperProfile {
+		if errBilling := completeClaudePassthroughBillingTurnFieldsDoc(ctx, e.cfg, auth, incomingHeaders, doc, cchSigning, claudeCodeDetection.Entrypoint, isProbeOrHelper); errBilling != nil {
+			return nil, errBilling
+		}
+	}
 	if continuityCtx.Initialized {
 		diagnosticsState = claudeDiagnosticsRequestState{
-			key:      continuityCtx.Key,
-			sequence: continuityCtx.Sequence,
-			promptID: continuityCtx.PromptID,
+			key:         continuityCtx.Key,
+			sequence:    continuityCtx.Sequence,
+			promptID:    continuityCtx.PromptID,
+			promptIndex: continuityCtx.PromptIndex,
+			turnIndex:   continuityCtx.TurnIndex,
+			hasCounters: true,
 		}
 	}
 	contextManagementState := claudeCodeContextManagementState{
@@ -149,12 +158,13 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 	}
 	if contextManagementState.eligible {
 		contextManagementState.automaticallyInjected = injectClaudeCodeContextManagementDoc(doc)
-		if fp.InjectDiagnostics && !isProbeOrHelper {
-			if continuityCtx.Initialized {
-				diagnosticsState = injectClaudeDiagnosticsWithStateDoc(doc, continuityCtx.Key, continuityCtx.Sequence, continuityCtx.PreviousMessageID, continuityCtx.PromptID)
-			} else {
-				diagnosticsState = injectClaudeDiagnosticsDoc(doc, auth, claudeSessionID)
-			}
+	}
+	diagnosticsEligible := isAnthropicUpstreamBase(baseURL) && fp.InjectDiagnostics && !isProbeOrHelper && !claudeCodeDetection.HelperProfile && (cloaked || (passthroughFirstParty && !doc.Get("diagnostics").Exists()))
+	if diagnosticsEligible {
+		if continuityCtx.Initialized {
+			diagnosticsState = injectClaudeDiagnosticsWithContinuityDoc(doc, *continuityCtx)
+		} else {
+			diagnosticsState = injectClaudeDiagnosticsDoc(doc, auth, claudeSessionID)
 		}
 	}
 
@@ -234,7 +244,11 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 	cchBilling := ""
 	if cchSigning {
 		if !claudeCodeDetection.HelperProfile || claudeBodyNeedsBillingFallbackDoc(doc) {
-			cchBilling = claudeCCHFallbackBillingHeaderDoc(ctx, e.cfg, auth, doc, claudeCodeDetection.Entrypoint)
+			fallbackEntrypoint := claudeCodeDetection.Entrypoint
+			if cloaked {
+				fallbackEntrypoint = claudeCloakEntrypointCLI
+			}
+			cchBilling = claudeCCHFallbackBillingHeaderDoc(ctx, e.cfg, auth, doc, fallbackEntrypoint)
 		}
 		err = ensureClaudeBillingHeaderCCHPlaceholderDoc(doc, cchBilling)
 		if err != nil {
@@ -252,7 +266,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		"diagnostics", "betas", "tool_choice",
 	)
 	if touchedPayloadPaths["diagnostics"] {
-		diagnosticsState = claudeDiagnosticsRequestState{}
+		diagnosticsState.skipMessageIDCommit = true
 	}
 	extraBetas, _ = extractAndRemoveBetasDoc(doc)
 	bodyForUpstream := doc.Bytes()
