@@ -288,6 +288,7 @@ func claudeTurnOriginForEntrypoint(entrypoint string) string {
 		return "human"
 	}
 }
+
 // generateBillingHeader creates the x-anthropic-billing-header text block that
 // Claude Code prepends to its system prompt. cch is present only on signed paths.
 func generateBillingHeader(cchSigning bool, version, messageText, entrypoint, workload string, isSubagent bool, prevReq, promptID string, turnOrigin ...string) string {
