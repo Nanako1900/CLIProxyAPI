@@ -70,10 +70,8 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	confirmedClaudeCode := isEffectiveConfirmedClaudeCode(claudeCodeDetection, wirePolicy)
 	ctx = e.pinResponsesSystemItemPlacement(ctx, auth, from, upstreamModel, wirePolicy, wireSettings)
 	claudeSessionID := ""
-	datePinSessionID := ""
 	if fp.ProfileClaudeCodeCLI {
-		datePinSessionID = helps.ClaudeDatePinSessionIDForRequest(incomingHeaders, originalPayload, req.Payload, confirmedClaudeCode, opts.Metadata, req.Metadata)
-		claudeSessionID = helps.ClaudeAgentSessionUUIDForRequestWithCredential(incomingHeaders, originalPayload, req.Payload, confirmedClaudeCode, auth, apiKey, opts.Metadata, req.Metadata)
+		claudeSessionID = helps.ClaudeAgentSessionUUIDForRequest(incomingHeaders, originalPayload, req.Payload, confirmedClaudeCode, opts.Metadata, req.Metadata)
 	}
 
 	continuityCtx := &helps.ClaudeContinuityContext{}
@@ -82,9 +80,6 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	ctx = helps.WithClaudeExecutionMetadata(ctx, helps.ClaudeRequestHasExecutionMetadata(opts.Metadata, req.Metadata))
 	if claudeSessionID != "" {
 		ctx = helps.WithClaudeSessionID(ctx, claudeSessionID)
-	}
-	if datePinSessionID != "" {
-		ctx = helps.WithClaudeDatePinSessionID(ctx, datePinSessionID)
 	}
 
 	webSearchSessionKey, webSearchTTL, webSearchLimit := e.claudeWebSearchResultCacheScope(ctx, auth, from, req, opts, originalPayload)
@@ -136,20 +131,11 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	if !isProbeOrHelper {
 		isProbeOrHelper = isClaudeProbeOrHelperRequestDoc(doc)
 	}
-	passthroughFirstParty := confirmedClaudeCode && !cloaked && !wirePolicy.ExplicitNever && !wirePolicy.Uncloak && fp.ProfileClaudeCodeCLI && isAnthropicUpstreamBase(baseURL)
-	if passthroughFirstParty && !isProbeOrHelper && !claudeCodeDetection.HelperProfile {
-		if errBilling := completeClaudePassthroughBillingTurnFieldsDoc(ctx, e.cfg, auth, incomingHeaders, doc, cchSigning, claudeCodeDetection.Entrypoint, isProbeOrHelper); errBilling != nil {
-			return resp, errBilling
-		}
-	}
 	if continuityCtx.Initialized {
 		diagnosticsState = claudeDiagnosticsRequestState{
-			key:         continuityCtx.Key,
-			sequence:    continuityCtx.Sequence,
-			promptID:    continuityCtx.PromptID,
-			promptIndex: continuityCtx.PromptIndex,
-			turnIndex:   continuityCtx.TurnIndex,
-			hasCounters: true,
+			key:      continuityCtx.Key,
+			sequence: continuityCtx.Sequence,
+			promptID: continuityCtx.PromptID,
 		}
 	}
 	contextManagementState := claudeCodeContextManagementState{
@@ -158,13 +144,12 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	}
 	if contextManagementState.eligible {
 		contextManagementState.automaticallyInjected = injectClaudeCodeContextManagementDoc(doc)
-	}
-	diagnosticsEligible := isAnthropicUpstreamBase(baseURL) && fp.InjectDiagnostics && !isProbeOrHelper && !claudeCodeDetection.HelperProfile && (cloaked || (passthroughFirstParty && !doc.Get("diagnostics").Exists()))
-	if diagnosticsEligible {
-		if continuityCtx.Initialized {
-			diagnosticsState = injectClaudeDiagnosticsWithContinuityDoc(doc, *continuityCtx)
-		} else {
-			diagnosticsState = injectClaudeDiagnosticsDoc(doc, auth, claudeSessionID)
+		if fp.InjectDiagnostics && !isProbeOrHelper {
+			if continuityCtx.Initialized {
+				diagnosticsState = injectClaudeDiagnosticsWithStateDoc(doc, continuityCtx.Key, continuityCtx.Sequence, continuityCtx.PreviousMessageID, continuityCtx.PromptID)
+			} else {
+				diagnosticsState = injectClaudeDiagnosticsDoc(doc, auth, claudeSessionID)
+			}
 		}
 	}
 
@@ -217,7 +202,6 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	if !explicitCacheMode {
 		normalizeCacheControlTTLDoc(doc)
 	}
-	normalizeCacheControlScopeDoc(doc)
 	// Set the built-in transport default before the explicit payload barrier.
 	// Native non-stream Haiku helper requests omit stream rather than sending
 	// false, so preserve that measured wire shape when the transport agrees.
@@ -252,11 +236,7 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	cchBilling := ""
 	if cchSigning {
 		if !claudeCodeDetection.HelperProfile || claudeBodyNeedsBillingFallbackDoc(doc) {
-			fallbackEntrypoint := claudeCodeDetection.Entrypoint
-			if cloaked {
-				fallbackEntrypoint = claudeCloakEntrypointCLI
-			}
-			cchBilling = claudeCCHFallbackBillingHeaderDoc(ctx, e.cfg, auth, doc, fallbackEntrypoint)
+			cchBilling = claudeCCHFallbackBillingHeaderDoc(ctx, e.cfg, auth, doc, claudeCodeDetection.Entrypoint)
 		}
 		err = ensureClaudeBillingHeaderCCHPlaceholderDoc(doc, cchBilling)
 		if err != nil {
@@ -277,7 +257,7 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		"diagnostics", "betas", "tool_choice",
 	)
 	if touchedPayloadPaths["diagnostics"] {
-		diagnosticsState.skipMessageIDCommit = true
+		diagnosticsState = claudeDiagnosticsRequestState{}
 	}
 	extraBetas, _ = extractAndRemoveBetasDoc(doc)
 	bodyForUpstream := doc.Bytes()
